@@ -161,8 +161,9 @@ const send = (token, room, content) => call(token, 'PUT', `/_matrix/client/v3/ro
   assert.strictEqual((await call(null, 'GET', '/hub/status')).status, 401);
   r = await call(staff, 'POST', '/hub/rooms/flags', { rooms: [mine], unread: true, archived: true });
   assert.strictEqual(r.status, 200);
-  assert.deepStrictEqual(r.data.flags[mine], { unread: true, archived: true });
-  assert.deepStrictEqual((await call(owner, 'GET', '/hub/status')).data.flags[mine], { unread: true, archived: true }, 'chủ thấy cờ do nhân viên đặt');
+  const marks = (f) => ({ unread: !!(f || {}).unread, archived: !!(f || {}).archived }); // (cờ còn có mốc "read" theo giờ)
+  assert.deepStrictEqual(marks(r.data.flags[mine]), { unread: true, archived: true });
+  assert.deepStrictEqual(marks((await call(owner, 'GET', '/hub/status')).data.flags[mine]), { unread: true, archived: true }, 'chủ thấy cờ do nhân viên đặt');
   assert.strictEqual((await call(staff, 'POST', '/hub/rooms/flags', { rooms: [other], unread: true })).status, 403, 'không đặt được cờ cho cuộc trò chuyện không được xem');
   assert.strictEqual((await call(staff, 'POST', '/hub/rooms/flags', { rooms: [mine] })).status, 400);
   assert.strictEqual((await call(owner, 'POST', '/hub/rooms/flags', { rooms: [other], unread: true })).status, 200);
@@ -174,10 +175,65 @@ const send = (token, room, content) => call(token, 'PUT', `/_matrix/client/v3/ro
   for (let i = 0; i < 40 && !unarchived; i++) { await new Promise((ok2) => setTimeout(ok2, 500)); unarchived = !((await call(owner, 'GET', '/hub/status')).data.flags[mine] || {}).archived; }
   assert.ok(unarchived, 'có tin mới thì cuộc trò chuyện tự bỏ lưu trữ');
   assert.strictEqual((await call(owner, 'POST', '/hub/rooms/flags', { rooms: [mine], unread: false })).status, 200);
-  execFileSync('python3', [path.join(__dirname, 'simulate.py'), 'old', '1', '0', 'Tin cũ được tải bù', '600']);
+  execFileSync('python3', [path.join(__dirname, 'simulate.py'), 'old', '1', '0', 'Tin cũ được tải bù', '100000']);
   let hist = null;
   for (let i = 0; i < 40 && !hist; i++) { await new Promise((ok2) => setTimeout(ok2, 500)); hist = (await call(owner, 'GET', '/hub/status')).data.history.find((h) => h.n === 1 && h.old >= 1) || null; }
   assert.ok(hist && hist.idleMs < 60000, 'cổng đếm được tin cũ đang về: ' + JSON.stringify(hist));
+  // ---- chỉ mục theo thời gian: tin cũ về SAU tin mới vẫn nằm đúng chỗ
+  const histPage = async (who, room, extra2) => call(who, 'GET', `/hub/history?room=${enc(room)}&limit=3${extra2 || ''}`);
+  r = await histPage(owner, mine);
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(r.data.events.length, 3);
+  assert.ok(!r.data.events.some((e) => e.content.body === 'Tin cũ được tải bù'), 'trang mới nhất không chứa tin cũ vừa về');
+  assert.ok(r.data.events.every((e, i2, all2) => !i2 || all2[i2 - 1].origin_server_ts <= e.origin_server_ts), 'xếp theo giờ tăng dần');
+  assert.strictEqual(r.data.more, true);
+  let seenOld = false, pages = 0, cursor = r.data.events[0];
+  while (cursor && pages < 60) {
+    const pg = await call(owner, 'GET', `/hub/history?room=${enc(mine)}&limit=100&before=${cursor.origin_server_ts}&beforeId=${enc(cursor.event_id)}`);
+    assert.ok(pg.data.events.every((e) => e.origin_server_ts <= cursor.origin_server_ts), 'trang sau chỉ gồm tin cũ hơn');
+    if (pg.data.events.some((e) => e.content.body === 'Tin cũ được tải bù')) { seenOld = true; assert.strictEqual(pg.data.more, false, 'tin cũ nhất nằm ở trang cuối'); assert.strictEqual(pg.data.events[0].content.body, 'Tin cũ được tải bù'); }
+    cursor = pg.data.more ? pg.data.events[0] : null;
+    pages++;
+  }
+  assert.ok(seenOld, 'lùi tới cùng thì gặp tin cũ');
+  r = await call(owner, 'GET', '/hub/status?v=0');
+  const sumMine = r.data.summary.rooms.find((x) => x.id === mine);
+  assert.ok(sumMine && sumMine.l.content.body !== 'Tin cũ được tải bù' && sumMine.n >= 4 && sumMine.o < Date.now() - 9 * 3600e3, 'tóm tắt: tin mới nhất không đổi, tin cũ nhất lùi về đúng');
+  assert.ok(!((await call(staff, 'GET', '/hub/status?v=0')).data.summary.rooms.some((x) => x.id === other)), 'nhân viên không thấy tóm tắt của cuộc trò chuyện ngoài quyền');
+  assert.strictEqual((await histPage(staff, mine)).status, 200);
+  assert.strictEqual((await histPage(staff, other)).status, 403);
+  // đã đọc theo giờ, dùng chung
+  const unreadOf = async (who) => { const d = (await call(who, 'GET', '/hub/status?v=0')).data; const x = d.summary.rooms.find((y) => y.id === mine); return x.i > ((d.flags[mine] || {}).read || 0); };
+  assert.strictEqual(await unreadOf(owner), true, 'có tin đến chưa đọc');
+  assert.strictEqual((await call(staff, 'POST', '/hub/rooms/flags', { rooms: [mine], read: true })).status, 200);
+  assert.strictEqual(await unreadOf(owner), false, 'nhân viên đọc thì chủ cũng thấy đã đọc');
+  execFileSync('python3', [path.join(__dirname, 'simulate.py'), 'old', '1', '0', 'Thêm một tin cũ nữa', '900']);
+  await new Promise((ok2) => setTimeout(ok2, 2500));
+  assert.strictEqual(await unreadOf(owner), false, 'tin cũ về sau không làm cuộc trò chuyện thành chưa đọc');
+  execFileSync('python3', [path.join(__dirname, 'simulate.py'), 'say', '1', '0', 'Tin mới thật sự']);
+  let nowUnread = false;
+  for (let i = 0; i < 20 && !nowUnread; i++) { await new Promise((ok2) => setTimeout(ok2, 500)); nowUnread = await unreadOf(owner); }
+  assert.ok(nowUnread, 'tin mới thật sự thì thành chưa đọc');
+  // 230 tin cũ dồn về (nhiều hơn một lần đồng bộ chứa được): chỉ mục không sót, không trùng, đúng thứ tự
+  const countOf = async () => ((await call(owner, 'GET', '/hub/status?v=0')).data.summary.rooms.find((x) => x.id === mine) || {}).n;
+  const nBefore = await countOf();
+  execFileSync('python3', [path.join(__dirname, 'simulate.py'), 'flood', '1', '0', '230']);
+  let nAfter = nBefore;
+  for (let i = 0; i < 60 && nAfter < nBefore + 230; i++) { await new Promise((ok2) => setTimeout(ok2, 500)); nAfter = await countOf(); }
+  assert.strictEqual(nAfter, nBefore + 230, 'chỉ mục đếm đủ số tin cũ vừa về');
+  const allIds = [];
+  let cur2 = null, lastTs = Infinity;
+  for (let pages2 = 0; pages2 < 40; pages2++) {
+    const pg = await call(owner, 'GET', `/hub/history?room=${enc(mine)}&limit=100` + (cur2 ? `&before=${cur2.origin_server_ts}&beforeId=${enc(cur2.event_id)}` : ''));
+    assert.strictEqual(pg.status, 200);
+    for (const e of [...pg.data.events].reverse()) { assert.ok(e.origin_server_ts <= lastTs, 'giờ không tăng khi lùi về quá khứ'); lastTs = e.origin_server_ts; allIds.push(e.event_id); }
+    if (!pg.data.more) break;
+    cur2 = pg.data.events[0];
+  }
+  assert.strictEqual(allIds.length, nAfter, 'lùi hết lịch sử thì đúng bằng số tin trong chỉ mục');
+  assert.strictEqual(new Set(allIds).size, allIds.length, 'không tin nào bị lặp');
+  ok('chỉ mục theo thời gian: lịch sử phân trang đúng thứ tự dù tin cũ về sau; tin mới nhất và "chưa đọc" không bị tin cũ làm sai; đúng quyền');
+
   r = await call(staff, 'GET', `/_matrix/client/v3/rooms/${enc(mine)}/joined_members`);
   assert.ok(r.status === 200 && r.data.joined && Object.keys(r.data.joined).length >= 2);
   assert.strictEqual((await call(staff, 'GET', `/_matrix/client/v3/rooms/${enc(other)}/joined_members`)).status, 403);

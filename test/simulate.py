@@ -133,6 +133,16 @@ if __name__ == '__main__':
         n = sys.argv[2]
         print(call(state['bridges'][n]['as_token'], 'PUT', '/_matrix/client/v3/rooms/%s/send/m.room.message/%d' % (q(sys.argv[3]), time.time() * 1e6),
                    {'msgtype': 'm.notice', 'body': sys.argv[4]}, '@fb%sbot:hop.local' % n)); sys.exit(0)
+    if len(sys.argv) > 4 and sys.argv[1] == 'flood':  # python3 test/simulate.py flood <số tài khoản> <thứ tự phòng> <số tin>: nhiều tin cũ dồn về như khi sao lưu nền chạy
+        made = json.load(open(os.path.join(ROOT, 'data', 'simulated.json')))['made']
+        rid, ghost = made[sys.argv[2]][int(sys.argv[3])]
+        count = int(sys.argv[4]); base = time.time() - 86400 * 30
+        for k in range(count):  # lô sau cũ hơn lô trước, trong mỗi lô thì tin cũ đi trước — đúng kiểu cầu nối tải ngược
+            batch, pos = divmod(k, 50)
+            ts = int((base - batch * 3600 + pos * 60) * 1000)
+            call(state['bridges'][sys.argv[2]]['as_token'], 'PUT', '/_matrix/client/v3/rooms/%s/send/m.room.message/%d?ts=%d' % (q(rid), time.time() * 1e6, ts),
+                 {'msgtype': 'm.text', 'body': 'Tin sao lưu %d' % k}, ghost if k % 4 else None) if k % 4 else call(state['doublepuppet']['as_token'], 'PUT', '/_matrix/client/v3/rooms/%s/send/m.room.message/%d?ts=%d' % (q(rid), time.time() * 1e6, ts), {'msgtype': 'm.text', 'body': 'Tin sao lưu %d' % k}, '@me:hop.local')
+        print('đã gửi', count); sys.exit(0)
     if len(sys.argv) > 5 and sys.argv[1] == 'old':  # python3 test/simulate.py old <số tài khoản> <thứ tự phòng> <nội dung> <số phút trước>: một tin cũ được tải bù
         made = json.load(open(os.path.join(ROOT, 'data', 'simulated.json')))['made']
         rid, ghost = made[sys.argv[2]][int(sys.argv[3])]

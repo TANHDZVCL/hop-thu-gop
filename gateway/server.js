@@ -244,11 +244,195 @@ function historyStat(acc) {
   return st;
 }
 
+// ---------------------------------------------------------------- chỉ mục theo thời gian
+//
+// Khi sao lưu nền chạy, cầu nối đưa tin cũ về SAU tin mới, nên thứ tự "tới trước tới sau" trên máy chủ Matrix không còn là
+// thứ tự thời gian. Cổng vì thế tự giữ một chỉ mục (giờ của tin, mã tin) cho từng cuộc trò chuyện và là nơi trả lời:
+// tin mới nhất là tin nào, cuộc trò chuyện có bao nhiêu tin và lùi về tới ngày nào, đã đọc tới đâu, và "60 tin trước thời điểm X".
+// Chỉ mục nằm trong bộ nhớ, dựng lại mỗi lần cổng khởi động (đọc lùi toàn bộ lịch sử từ máy chủ Matrix nội bộ).
+
+const MSG_TYPES = ['m.room.message', 'm.sticker'];
+const INDEX_TYPES = [...MSG_TYPES, 'm.reaction', 'm.room.redaction'];
+const index = new Map(); // mã phòng -> chỉ mục
+let summaryVersion = 0;
+
+function roomIndex(id) {
+  let x = index.get(id);
+  if (!x) {
+    x = { items: [], sorted: true, known: new Map(), reactions: new Map(), reactionOf: new Map(), edits: new Map(),
+      latest: null, lastIn: 0, oldest: 0, from: null, complete: false, crawling: null, v: ++summaryVersion };
+    index.set(id, x);
+  }
+  return x;
+}
+const touch = (x) => { x.v = ++summaryVersion; };
+const isEdit = (ev) => { const rel = (ev.content || {})['m.relates_to']; return !!rel && rel.rel_type === 'm.replace' && !!rel.event_id; };
+// Bản rút gọn của một tin để hiện ở danh sách (không kèm tệp, không kèm định dạng).
+function brief(ev) {
+  const c = ev.content || {};
+  const content = { msgtype: c.msgtype, body: typeof c.body === 'string' ? c.body.slice(0, 200) : undefined, filename: typeof c.filename === 'string' ? c.filename.slice(0, 120) : undefined };
+  if (c[TAG]) content[TAG] = c[TAG];
+  if (c.url) content.url = c.url;
+  return { event_id: ev.event_id, type: ev.type, sender: ev.sender, origin_server_ts: ev.origin_server_ts || 0, content };
+}
+
+// Đưa một sự kiện vào chỉ mục. Trả về true nếu là sự kiện chưa từng thấy.
+function indexEvent(roomId, ev) {
+  if (!ev || !ev.event_id || !INDEX_TYPES.includes(ev.type)) return false;
+  const x = roomIndex(roomId);
+  if (x.known.has(ev.event_id)) return false;
+  const ts = ev.origin_server_ts || 0;
+  const c = ev.content || {};
+  const rel = c['m.relates_to'];
+  x.known.set(ev.event_id, ts);
+  if (ev.type === 'm.reaction') {
+    if (rel && rel.event_id && typeof rel.key === 'string') {
+      if (!x.reactions.has(rel.event_id)) x.reactions.set(rel.event_id, new Map());
+      x.reactions.get(rel.event_id).set(ev.event_id, { key: rel.key.slice(0, 40), sender: ev.sender, ts });
+      x.reactionOf.set(ev.event_id, rel.event_id);
+    }
+    return true;
+  }
+  if (ev.type === 'm.room.redaction') {
+    const target = ev.redacts || c.redacts;
+    const of = x.reactionOf.get(target);
+    if (of) { const m = x.reactions.get(of); if (m) { m.delete(target); if (!m.size) x.reactions.delete(of); } x.reactionOf.delete(target); }
+    if (x.latest && x.latest.event_id === target) { x.latest = Object.assign({}, x.latest, { content: {} }); touch(x); }
+    return true;
+  }
+  if (isEdit(ev)) {
+    const old = x.edits.get(rel.event_id);
+    if (!old || old.ts < ts) x.edits.set(rel.event_id, { id: ev.event_id, ts });
+    if (x.latest && x.latest.event_id === rel.event_id && c['m.new_content']) { x.latest = brief(Object.assign({}, ev, { event_id: rel.event_id, origin_server_ts: x.latest.origin_server_ts, content: Object.assign({}, c['m.new_content'], c[TAG] ? { [TAG]: c[TAG] } : {}) })); touch(x); }
+    return true;
+  }
+  const n = x.items.length;
+  if (n && (ts < x.items[n - 1][0] || (ts === x.items[n - 1][0] && ev.event_id < x.items[n - 1][1]))) x.sorted = false;
+  x.items.push([ts, ev.event_id]);
+  if (!x.oldest || ts < x.oldest) x.oldest = ts;
+  if (!x.latest || ts > x.latest.origin_server_ts || (ts === x.latest.origin_server_ts && ev.event_id > x.latest.event_id)) x.latest = brief(ev);
+  if (ev.sender !== ME && c.msgtype !== 'm.notice' && ts > x.lastIn) x.lastIn = ts;
+  touch(x);
+  return true;
+}
+
+function sortIndex(x) {
+  if (x.sorted) return;
+  x.items.sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  x.sorted = true;
+}
+
+const crawlFilter = encodeURIComponent(JSON.stringify({ types: INDEX_TYPES, lazy_load_members: true }));
+// Đọc lùi lịch sử của một phòng từ mốc `from`. stopAtKnown: dừng khi gặp sự kiện đã có (lấp khoảng trống giữa hai lần đồng bộ).
+async function readBack(roomId, from, stopAtKnown) {
+  const x = roomIndex(roomId);
+  for (;;) {
+    await slot();
+    let r;
+    try { r = await mx('GET', `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=100&filter=${crawlFilter}` + (from ? '&from=' + encodeURIComponent(from) : '')); } finally { release(); }
+    if (r.status !== 200) throw new Error('messages ' + r.status);
+    const chunk = r.data.chunk || [];
+    let hitKnown = false;
+    for (const ev of chunk) { if (!indexEvent(roomId, ev) && INDEX_TYPES.includes(ev.type)) hitKnown = true; }
+    if (!r.data.end || !chunk.length) return null;
+    from = r.data.end;
+    if (!stopAtKnown) x.from = from;
+    if (stopAtKnown && hitKnown) return from;
+  }
+}
+// Dựng chỉ mục đầy đủ cho một phòng (một lần). Gọi nhiều lần thì dùng chung một lượt chạy.
+function crawl(roomId) {
+  const x = roomIndex(roomId);
+  if (x.complete) return Promise.resolve();
+  if (!x.crawling) {
+    x.crawling = (async () => {
+      try { if (x.from) await readBack(roomId, x.from, false); x.complete = true; touch(x); }
+      catch (err) { log('Chưa lập xong chỉ mục cho một cuộc trò chuyện:', err.message); }
+      finally { x.crawling = null; }
+    })();
+  }
+  return x.crawling;
+}
+let crawlQueued = new Set();
+let crawlRunning = false;
+async function crawlAll() {
+  if (crawlRunning) return;
+  crawlRunning = true;
+  try {
+    while (crawlQueued.size) {
+      // cuộc trò chuyện có tin gần đây nhất được lập chỉ mục trước
+      const ids = [...crawlQueued].sort((a, b) => ((roomIndex(b).latest || {}).origin_server_ts || 0) - ((roomIndex(a).latest || {}).origin_server_ts || 0)).slice(0, 3);
+      for (const id of ids) crawlQueued.delete(id);
+      await Promise.all(ids.map((id) => crawl(id)));
+    }
+  } finally { crawlRunning = false; }
+}
+
+// "Đã đọc tới giờ nào" của từng cuộc trò chuyện, dùng chung cho mọi người (lưu cùng file với cờ).
+function setRead(id, ts) {
+  if (!(ts > 0)) return;
+  const f = roomFlags[id] || {};
+  if ((f.read || 0) >= ts) return;
+  f.read = ts;
+  roomFlags[id] = f;
+  flagsDirty = true;
+  const x = index.get(id);
+  if (x) touch(x);
+}
+async function tsOfEvent(roomId, eventId) {
+  const x = roomIndex(roomId);
+  if (x.known.has(eventId)) return x.known.get(eventId);
+  const r = await mx('GET', `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/event/${encodeURIComponent(eventId)}`);
+  return r.status === 200 ? r.data.origin_server_ts || 0 : 0;
+}
+
+function summaryFor(user, sinceV) {
+  const rooms = [];
+  let total = 0, done = 0;
+  for (const [id, x] of index) {
+    const info = roomInfo.get(id);
+    if (!info || info.acc == null || info.mgmt || info.space || !roomAllowed(user, info)) continue;
+    total++;
+    if (x.complete) done++;
+    if (x.v > sinceV) rooms.push({ id, n: x.items.length, o: x.oldest, i: x.lastIn, l: x.latest, done: x.complete });
+  }
+  return { v: summaryVersion, rooms, indexed: done, total };
+}
+
+// Trả về tối đa `limit` tin đứng ngay trước mốc (before, beforeId) theo thời gian, kèm cảm xúc và bản sửa mới nhất của chúng.
+async function historyPage(roomId, before, beforeId, limit) {
+  await crawl(roomId);
+  const x = roomIndex(roomId);
+  sortIndex(x);
+  let end = x.items.length;
+  if (before) {
+    let lo = 0, hi = x.items.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; const it = x.items[mid]; if (it[0] < before || (it[0] === before && beforeId && it[1] < beforeId)) lo = mid + 1; else hi = mid; }
+    end = lo;
+  }
+  const start = Math.max(0, end - limit);
+  const picked = x.items.slice(start, end);
+  const fetchEvent = async (id) => {
+    await slot();
+    try { const r = await mx('GET', `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/event/${encodeURIComponent(id)}`); return r.status === 200 ? r.data : null; }
+    catch { return null; } finally { release(); }
+  };
+  const events = (await Promise.all(picked.map(([, id]) => fetchEvent(id)))).filter(Boolean);
+  const edits = (await Promise.all(picked.map(([, id]) => (x.edits.has(id) ? fetchEvent(x.edits.get(id).id) : null)))).filter(Boolean);
+  const reactions = [];
+  for (const [, id] of picked) {
+    for (const [rid, r] of x.reactions.get(id) || []) {
+      reactions.push({ type: 'm.reaction', event_id: rid, sender: r.sender, origin_server_ts: r.ts, content: { 'm.relates_to': { rel_type: 'm.annotation', event_id: id, key: r.key } } });
+    }
+  }
+  return { events, edits, reactions, more: start > 0, total: x.items.length, oldest: x.oldest, complete: x.complete };
+}
+
 async function background() {
   const types = ['m.room.create', 'm.bridge', 'uk.half-shot.bridge'];
-  const msgTypes = ['m.room.message', 'm.sticker'];
+  const msgTypes = MSG_TYPES;
   const filter = encodeURIComponent(JSON.stringify({
-    room: { timeline: { limit: 30, types: [...types, ...msgTypes] }, state: { types, lazy_load_members: true }, ephemeral: { types: [] }, account_data: { types: [] } },
+    room: { timeline: { limit: 100, types: [...types, ...INDEX_TYPES] }, state: { types, lazy_load_members: true }, ephemeral: { types: ['m.receipt'] }, account_data: { types: [] } },
     presence: { types: [] }, account_data: { types: [] },
   }));
   const invites = new Set();
@@ -263,15 +447,37 @@ async function background() {
       since = r.data.next_batch;
       const rooms = r.data.rooms || {};
       for (const id of Object.keys(rooms.invite || {})) invites.add(id);
-      for (const id of Object.keys(rooms.leave || {})) { roomInfo.delete(id); invites.delete(id); seenRooms.delete(id); if (roomFlags[id]) { delete roomFlags[id]; flagsDirty = true; } }
+      for (const id of Object.keys(rooms.leave || {})) { roomInfo.delete(id); invites.delete(id); seenRooms.delete(id); index.delete(id); crawlQueued.delete(id); if (roomFlags[id]) { delete roomFlags[id]; flagsDirty = true; } }
       const now = Date.now();
       await Promise.all(Object.entries(rooms.join || {}).map(async ([id, j]) => {
         invites.delete(id);
-        const events = (j.timeline || {}).events || [];
+        const tl = j.timeline || {};
+        const events = tl.events || [];
         const changed = [...((j.state || {}).events || []), ...events].some((e) => types.includes(e.type));
         if (changed) roomInfo.delete(id);
         const isNew = !seenRooms.has(id);
         seenRooms.add(id);
+        // --- chỉ mục thời gian
+        const x = roomIndex(id);
+        for (const ev of events) {
+          indexEvent(id, ev);
+          // Tin đến mà lúc tới nơi đã cũ hơn 7 ngày (tin đang được sao lưu về): không tính là chưa đọc.
+          if (MSG_TYPES.includes(ev.type) && ev.sender !== ME && now - (ev.origin_server_ts || now) > 7 * 864e5) setRead(id, ev.origin_server_ts);
+        }
+        if (isNew) {
+          if (tl.limited && tl.prev_batch) { x.from = tl.prev_batch; crawlQueued.add(id); } else { x.complete = true; touch(x); }
+          // Lần đầu thấy phòng này mà chưa có mốc "đã đọc": lấy theo máy chủ (không có tin chưa đọc thì coi như đã đọc hết).
+          if (!(roomFlags[id] && roomFlags[id].read) && j.unread_notifications && !j.unread_notifications.notification_count && !incremental) setRead(id, now);
+        } else if (tl.limited && tl.prev_batch) {
+          readBack(id, tl.prev_batch, true).catch((err) => log('Chưa lấp được khoảng trống của chỉ mục:', err.message)); // giữa hai lần đồng bộ có nhiều hơn 100 sự kiện
+        }
+        // @me đã đọc (trên điện thoại hoặc ở trang này): ghi mốc theo GIỜ của tin được đọc
+        for (const eph of (j.ephemeral || {}).events || []) {
+          if (eph.type !== 'm.receipt') continue;
+          for (const [eventId, kinds] of Object.entries(eph.content || {})) {
+            if (['m.read', 'm.read.private'].some((k) => kinds && kinds[k] && kinds[k][ME])) setRead(id, await tsOfEvent(id, eventId));
+          }
+        }
         const old = incremental ? events.filter((e) => msgTypes.includes(e.type) && now - (e.origin_server_ts || now) > OLD_MS).length : 0;
         // Có tin mới thì cuộc trò chuyện đang lưu trữ tự quay lại danh sách, như Messenger.
         if (incremental && roomFlags[id] && roomFlags[id].archived && events.some((e) => msgTypes.includes(e.type) && now - (e.origin_server_ts || now) <= OLD_MS)) setFlag(id, 'archived', false);
@@ -283,6 +489,7 @@ async function background() {
           if (old) { st.old += old; st.last = Date.now(); if ((j.timeline || {}).limited) st.more = true; }
         }
       }));
+      crawlAll().catch(() => {});
       for (const id of invites) {
         const j = await mx('POST', `/_matrix/client/v3/join/${encodeURIComponent(id)}`, {});
         if (j.status === 200 || j.status === 403 || j.status === 404) invites.delete(id);
@@ -394,19 +601,30 @@ async function hubApi(req, res, url) {
         return { n: a.n, old: st.old, rooms: st.rooms, more: st.more, idleMs: now - st.last };
       }),
       flags: flagsFor(user),
+      summary: summaryFor(user, Number(url.searchParams.get('v')) || 0),
     });
+  }
+
+  // Một trang lịch sử theo thời gian của một cuộc trò chuyện.
+  if (p === '/hub/history' && req.method === 'GET') {
+    const roomId = url.searchParams.get('room') || '';
+    const info = await getRoom(roomId);
+    if (!roomAllowed(user, info) || (info.acc == null && user.role !== 'owner')) return deny(res, 403, 'Bạn không có quyền với cuộc trò chuyện này.');
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 60));
+    return send(res, 200, await historyPage(roomId, Number(url.searchParams.get('before')) || 0, url.searchParams.get('beforeId') || '', limit));
   }
 
   // Đặt / bỏ cờ "chưa đọc" và "lưu trữ" cho một hay nhiều cuộc trò chuyện mà người này được xem.
   if (p === '/hub/rooms/flags' && req.method === 'POST') {
     const body = await jsonBody(req, 64 * 1024);
     const ids = Array.isArray(body.rooms) ? body.rooms.filter((x) => typeof x === 'string' && x.length < 256).slice(0, 500) : [];
-    if (!ids.length || !['unread', 'archived'].some((k) => typeof body[k] === 'boolean')) return deny(res, 400, 'Yêu cầu không hợp lệ.');
+    if (!ids.length || !(['unread', 'archived'].some((k) => typeof body[k] === 'boolean') || body.read === true)) return deny(res, 400, 'Yêu cầu không hợp lệ.');
     let changed = 0;
     for (const id of ids) {
       const info = await getRoom(id);
       if (info.acc == null || info.mgmt || info.space || !roomAllowed(user, info)) continue;
       for (const key of ['unread', 'archived']) if (typeof body[key] === 'boolean') setFlag(id, key, body[key]);
+      if (body.read === true) { setRead(id, Math.max(Date.now(), (index.get(id) || {}).lastIn || 0)); setFlag(id, 'unread', false); } // đã đọc hết tới lúc này
       changed++;
     }
     if (!changed) return deny(res, 403, 'Bạn không có quyền với cuộc trò chuyện này.');

@@ -14,7 +14,7 @@ Facebook 3 ── proxy 3 ── cầu nối 3 ┘                              
 ```
 
 "Cầu nối" là phần mềm mã nguồn mở [mautrix-meta](https://github.com/mautrix/meta): nó đăng nhập vào Messenger thay bạn.
-Gói dựng cầu nối ngay trên máy bạn từ mã nguồn chính thức kèm hai bản vá nhỏ (xem "Bản vá web.facebook.com" và "Tin nhắn cũ").
+Gói dựng cầu nối ngay trên máy bạn từ mã nguồn chính thức kèm hai bản vá nhỏ (xem "Bản vá web.facebook.com" và "Tin nhắn cũ và sao lưu nền").
 
 > **Đọc trước khi dùng.** Các phần mềm như Pancake nối với **Trang (Page)** qua cổng chính thức của Facebook.
 > Tài khoản cá nhân không có cổng chính thức nào như vậy, nên cầu nối dùng giao thức **không chính thức** của Messenger.
@@ -33,7 +33,7 @@ Gói dựng cầu nối ngay trên máy bạn từ mã nguồn chính thức kè
 | File | Nội dung |
 |---|---|
 | `accounts.txt` | Mỗi dòng một tài khoản Facebook: `số \| tên hiển thị \| proxy` |
-| `site.txt` | `domain`: tên miền của trang chat khi chạy trên VPS (để trống nếu chỉ dùng trên chính máy này). `history`: số tin nhắn cũ tải về cho mỗi cuộc trò chuyện (xem "Tin nhắn cũ"). |
+| `site.txt` | `domain`: tên miền của trang chat khi chạy trên VPS (để trống nếu chỉ dùng trên chính máy này). `history`: số tin nhắn cũ tải về lúc đăng nhập. `backup`: bật/tắt sao lưu nền toàn bộ tin cũ (xem "Tin nhắn cũ và sao lưu nền"). |
 | `web/custom.css` | CSS riêng của bạn (xem "Tùy chỉnh giao diện") |
 
 Ví dụ `accounts.txt`:
@@ -115,7 +115,7 @@ Với mỗi tài khoản:
 3. Bấm **Sao chép cookie** (cookie nằm trong bộ nhớ tạm 90 giây rồi tự xóa).
 4. Mở trang chat, bấm nút **Tài khoản & cầu nối** (hình một người, cạnh chữ "Đoạn chat"), dán vào ô của tài khoản có cùng số.
 5. Nếu muốn có **tin nhắn cũ của các cuộc trò chuyện mã hóa đầu cuối**, điền thêm **mã PIN Messenger** (6 số) vào ô ngay dưới
-   (xem "Tin nhắn cũ"). Không cần thì để trống.
+   (xem "Tin nhắn cũ và sao lưu nền"). Không cần thì để trống.
 6. Bấm **Đăng nhập bằng cookie**. Trang tự trả lời các câu hỏi của bot; khi bot báo đăng nhập thành công, các cuộc trò chuyện
    lần lượt xuất hiện ở danh sách bên trái.
 
@@ -141,36 +141,46 @@ Cookie không bao giờ được gửi theo một lần chuyển hướng ra ngo
 - Muốn cập nhật cầu nối: đổi mã phiên bản `BRIDGE_COMMIT` trong `bridge/Dockerfile` rồi chạy lại file khởi động.
   Nếu bản vá không còn khớp với mã mới, bước dựng sẽ báo lỗi và cầu nối cũ vẫn chạy.
 
-## Tin nhắn cũ
+## Tin nhắn cũ và sao lưu nền
 
-Tin cũ chỉ tải được **một lần, lúc cuộc trò chuyện xuất hiện lần đầu** (ngay sau khi đăng nhập tài khoản Facebook). Máy chủ
-lưu tin loại này không chèn thêm lịch sử vào giữa được. Vì vậy mọi thứ dưới đây phải đặt xong **trước khi dán cookie**; muốn
-tải lại sâu hơn thì cài lại từ đầu (xem "Dữ liệu nằm ở đâu") rồi đăng nhập lại.
+Có hai lớp, chạy nối tiếp nhau:
 
-**Cuộc trò chuyện thường (không mã hóa)**
+**1. Lúc đăng nhập** — mỗi cuộc trò chuyện xuất hiện kèm `history` tin gần nhất (`site.txt`, mặc định 200). Các cuộc trò chuyện
+lần lượt xin lịch sử từ Facebook (4 cuộc một lúc); cuộc nào chờ quá 3 phút thì tạm chỉ có vài tin cuối.
 
-- Mỗi cuộc tải về `history` tin gần nhất (`site.txt`, mặc định 200). Từ đó trở đi mọi tin mới đều được lưu lại.
-- Ngay sau khi đăng nhập, các cuộc trò chuyện **lần lượt** xin lịch sử từ Facebook (4 cuộc một lúc) thay vì xin dồn dập.
-  Cuộc nào phải chờ quá 3 phút thì chỉ lấy vài tin cuối đi kèm. Nghĩa là các cuộc **gần đây nhất** được tải sâu, các cuộc rất
-  cũ có thể chỉ có vài tin cuối.
-- Đừng đặt `history` quá lớn ngay: tải rất nhiều tin ngay sau khi đăng nhập là kiểu hành vi Facebook dễ nghi ngờ.
-  Nên tăng từ từ (200 → 500 → 1000).
+**2. Sao lưu nền** (`backup = on` trong `site.txt`, mặc định bật) — sau đó cầu nối tự lấy thêm tin cũ hơn, khoảng 100 tin mỗi
+20 giây, lần lượt cho từng cuộc trò chuyện, chạy ngầm cho tới khi hết lịch sử. Áp dụng cho cả các cuộc đã có sẵn từ trước,
+không cần cài lại hay dán lại cookie.
 
-**Cuộc trò chuyện mã hóa đầu cuối**
+- Tốc độ có chủ đích là chậm: khoảng 18.000 tin mỗi giờ cho mỗi tài khoản. Tài khoản nhiều tin mất vài giờ đến vài ngày;
+  máy phải bật trong lúc đó. Tắt máy thì lần bật sau chạy tiếp.
+- **Kéo toàn bộ lịch sử là hành vi Facebook dễ để ý hơn dùng bình thường**, dù đã giãn chậm. Muốn dừng: đặt `backup = off`
+  rồi chạy lại file khởi động.
+- Xem tiến độ: thanh báo phía trên danh sách đoạn chat, và trang **Sao lưu** (chữ "Sao lưu" ở góc dưới bên trái) liệt kê mỗi
+  cuộc trò chuyện đã lưu bao nhiêu tin, lùi về tới ngày nào. Bảng thông tin của từng cuộc cũng ghi "Đã lưu N tin · cũ nhất …".
+- Trang không biết bên Facebook có tổng cộng bao nhiêu tin. "Đủ hay chưa" phải so ngày cũ nhất ở đây với Messenger; khi
+  không còn tin cũ nào về trong 5 phút, thanh báo đổi thành "Đã tải xong".
 
-- Tin cũ của các cuộc này nằm trong kho mã hóa của Messenger, chỉ mở được bằng **mã PIN "lưu trữ bảo mật"** (6 số) bạn đã đặt
-  trong Messenger. Điền mã PIN vào ô ngay dưới ô cookie **trước khi** bấm "Đăng nhập bằng cookie".
+**Cuộc trò chuyện mã hóa đầu cuối** — tin cũ nằm trong kho mã hóa của Messenger, chỉ mở được bằng **mã PIN "lưu trữ bảo mật"**
+(6 số) bạn đã đặt trong Messenger.
+
+- Tài khoản mới: điền mã PIN vào ô ngay dưới ô cookie **trước khi** bấm "Đăng nhập bằng cookie".
+- Tài khoản đang đăng nhập sẵn: điền mã PIN vào ô đó rồi bấm **Khôi phục tin mã hóa bằng mã PIN**. Không cần đăng nhập lại.
 - Trang tự trả lời bot (chọn khôi phục, gửi mã PIN). Mã PIN không được lưu: nó được che trên màn hình, chỉ gửi một lần, và
   cầu nối xóa tin nhắn chứa mã PIN ngay sau khi đọc.
 - **Messenger chỉ cho nhập sai mã PIN vài lần rồi khóa việc khôi phục.** Không nhớ chắc thì để trống. Nếu bot báo sai mã PIN,
   trang không tự gửi lại; bạn tự gõ lại trong phòng điều khiển (ô nhập được che), hoặc gõ `skip` để bỏ qua.
-- Không điền mã PIN thì các cuộc mã hóa chỉ có tin từ lúc đăng nhập trở đi.
-- Sau khi đăng nhập, các cuộc mã hóa chờ tối đa 5 phút cho bước mã PIN rồi mới tải tin cũ. Nhập mã PIN muộn hơn thế thì
-  những cuộc đã hiện ra sẽ không có tin cũ.
+- Không có mã PIN thì các cuộc mã hóa chỉ có tin từ lúc đăng nhập trở đi.
 
-**Hai bản vá liên quan** (`bridge/history.patch`): cầu nối bản chính thức bỏ cuộc nếu Facebook không trả lời trong 5 giây và
-không chờ mã PIN trước khi tạo các cuộc mã hóa; bản vá cho các cuộc trò chuyện xếp hàng, chờ câu trả lời (và giữ phần đã tải
-nếu hết giờ), và chờ bước mã PIN.
+**Vì sao cần cổng xếp lại tin** — máy chủ lưu tin (Matrix) chỉ biết nối tin mới vào cuối, không chèn được lịch sử vào giữa.
+Khi sao lưu nền chạy, tin cũ vì thế tới SAU tin mới. Cổng (`gateway/server.js`) giữ một chỉ mục theo thời gian cho từng cuộc
+trò chuyện và trả lời trang chat theo giờ thật của tin: tin mới nhất, thứ tự hiển thị, "chưa đọc", và việc lùi về quá khứ.
+Chỉ mục nằm trong bộ nhớ và được dựng lại mỗi lần cổng khởi động (đọc lại từ máy chủ lưu tin trên chính máy bạn).
+
+**Các thay đổi đối với cầu nối** (`bridge/`): `history.patch` cho các cuộc trò chuyện xếp hàng xin lịch sử, chờ câu trả lời
+(bản chính thức bỏ cuộc sau 5 giây), giữ phần đã tải nếu hết giờ, và chờ bước mã PIN. Ngoài ra `bridge/Dockerfile` bỏ một
+phép kiểm tra trong thư viện của cầu nối: bản chính thức từ chối bật hàng đợi sao lưu nền trên máy chủ không chèn được lịch
+sử — gói này bật được vì đã có cổng xếp lại tin.
 
 ## Nhân viên và phân quyền
 
@@ -297,6 +307,8 @@ Cả giao diện nằm trong thư mục `web/`, sửa xong chỉ cần tải l�
 
 - File khởi động dựng cả cụm từ đầu và in tài khoản chủ lần đầu; cài mới ở thư mục khác trong khi bản cũ còn chạy không dùng
   nhầm dữ liệu của bản cũ; chép đè lên bản cũ thì giữ nguyên dữ liệu.
+- Chỉ mục theo thời gian của cổng: tin cũ về sau tin mới (kể cả 230 tin dồn về một lúc) vẫn được xếp đúng, không sót, không
+  trùng; tin mới nhất, dòng xem trước và "chưa đọc" không bị tin cũ làm sai; khởi động lại cổng thì chỉ mục dựng lại đủ.
 - Cổng (`test/gateway-test.js`): chưa đăng nhập thì không đọc được gì; nhân viên chỉ thấy cuộc trò chuyện của tài khoản được cấp;
   bị chặn ở mọi lệnh khác, kể cả khi gọi thẳng vào máy chủ bằng đường dẫn lắt léo; tin và cảm xúc được ghi đúng tên người gửi,
   không giả mạo được; lệnh `!fb` bị chặn; nhân viên chỉ thu hồi được tin của mình; đổi quyền/khóa/đổi mật khẩu thu hồi phiên cũ;
@@ -323,8 +335,10 @@ Chưa kiểm tra được:
 - Các tính năng mới **với Messenger thật**: thả cảm xúc, trả lời, thu hồi, báo đang nhập, "Đã xem", ai đã xem trong nhóm
   (mới thử với cuộc trò chuyện giả lập; phía cầu nối các tính năng này là của bản chính thức).
 - Cơ chế tự lấy dữ liệu của bản cài cũ khi cập nhật **trên Windows** (`start.bat`): mới thử phần tương ứng trên Linux.
-- **Việc tải tin nhắn cũ với Facebook thật**: cả phần xếp hàng / chờ câu trả lời (`bridge/history.patch`) lẫn khôi phục kho mã hóa
-  bằng mã PIN. Mã dựng được và luồng hỏi–đáp mã PIN đã thử với bot giả lập, nhưng chưa có lần tải lịch sử thật nào chạy qua.
+- **Việc tải tin nhắn cũ với Facebook thật**: phần xếp hàng / chờ câu trả lời (`bridge/history.patch`), khôi phục kho mã hóa bằng
+  mã PIN, và **sao lưu nền** (hàng đợi tải ngược của cầu nối trên máy chủ thường — cách dùng mà bản chính thức không hỗ trợ).
+  Mã dựng được, cầu nối khởi động được với hàng đợi bật, và phần cổng xếp lại tin đã thử kỹ với tin cũ giả lập; nhưng chưa có
+  lần tải lịch sử thật nào từ Facebook chạy qua.
 - Phản ứng của Facebook về lâu dài với cách dùng này.
 - Chạy trên một VPS thật với tên miền thật (việc xin chứng chỉ Let's Encrypt chưa được thử).
 - Proxy thật của bạn.

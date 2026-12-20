@@ -488,7 +488,7 @@ function handleSync(data) {
   // Lời mời vào cuộc trò chuyện mới do cổng tự nhận ở phía máy chủ, không cần trình duyệt nào đang mở.
   for (const id of Object.keys(rs.leave || {})) { rooms.delete(id); if (current === id) closeChat(); }
   const fresh = [];
-  let touchedCurrent = false, typingCurrent = false;
+  let touchedCurrent = false, typingCurrent = false, reloadCurrent = false;
   for (const [id, j] of Object.entries(rs.join || {})) {
     const r = room(id);
     const sum = j.summary || {};
@@ -496,13 +496,17 @@ function handleSync(data) {
     if (sum['m.joined_member_count'] != null) r.joined = sum['m.joined_member_count'];
     for (const ev of (j.state && j.state.events) || []) applyState(r, ev);
     const tl = j.timeline || {};
-    if (tl.limited && r.events.length) { r.events = []; r.ids = new Set(); r.reactions = new Map(); r.edits = new Map(); r.prev = undefined; }
-    if (r.prev === undefined) r.prev = tl.prev_batch || null;
+    // Giữa hai lần đồng bộ có quá nhiều sự kiện: phần đang giữ có thể thiếu, lần mở tới sẽ lấy lại từ cổng.
+    if (tl.limited && synced) { r.hist = null; if (id === current) reloadCurrent = true; }
     const before = r.ids.size;
     for (const ev of tl.events || []) {
-      if (ev.event_id) r.streamLast = ev.event_id; // sự kiện tới sau cùng: "đã đọc" phải trỏ vào đây thì máy chủ mới xóa hết số chưa đọc
+      const ts = ev.origin_server_ts || 0;
+      // Cuộc trò chuyện đang mở chỉ giữ một "cửa sổ" tin gần nhất. Tin cũ hơn cửa sổ (đang được sao lưu nền đưa về)
+      // thì bỏ qua ở đây; cuộn lên sẽ lấy từ cổng theo đúng thứ tự thời gian.
+      if (r.hist && r.hist.ready && r.hist.more && isMessage(ev) && ev.state_key == null && r.events.length && ts < (r.events[0].origin_server_ts || 0)
+        && !(((ev.content || {})['m.relates_to'] || {}).rel_type === 'm.replace')) continue;
       if (addEvent(r, ev, false)) {
-        r.ts = Math.max(r.ts, ev.origin_server_ts || 0);
+        if (ev.sender !== me && !isSystem(r, ev) && ts > (r.lastIn || 0)) r.lastIn = ts;
         if (ev.sender !== me) r.typing = r.typing.filter((u) => u !== ev.sender);
         if ((ev.content || {}).url) r.att = null; // có ảnh / tệp mới: bảng thông tin sẽ tải lại danh sách
         // chỉ báo tin thật sự mới; tin cũ đang được tải bù thì không bật thông báo
@@ -510,11 +514,11 @@ function handleSync(data) {
       }
     }
     for (const ev of (j.ephemeral && j.ephemeral.events) || []) { applyEphemeral(r, ev); if (id === current) typingCurrent = true; }
-    if (j.unread_notifications) r.unread = j.unread_notifications.notification_count || 0;
     classify(r);
     if (id === current && (r.ids.size !== before || typingCurrent)) touchedCurrent = true;
   }
   synced = true;
+  if (reloadCurrent && rooms.has(current)) loadLatest(rooms.get(current)).then(() => { nodeCache = new Map(); renderMessages(); markRead(); });
   if (touchedCurrent) { renderMessages(); renderTyping(); markRead(); updateSecretInput(); }
   renderSidebar();
   if (panelKind === 'accounts') renderAccountsStatus();
@@ -547,20 +551,33 @@ function notify(r, ev) {
   n.onclick = () => { window.focus(); openChat(r.id); };
 }
 
-// Báo đã đọc. Hai việc khác nhau:
-//  - m.read vào tin MỚI NHẤT THEO GIỜ: cầu nối báo "đã xem" sang Messenger (bỏ qua nếu đã tắt Thông báo đã đọc);
-//  - m.read.private vào sự kiện TỚI SAU CÙNG: máy chủ xóa số chưa đọc. Hai cái này khác nhau khi tin cũ được tải bù về sau tin mới.
+// ---- tin mới nhất / chưa đọc: tính theo GIỜ của tin, lấy cái mới hơn giữa những gì trang đang giữ và tóm tắt của cổng
+let summary = new Map(); // mã phòng -> { n: số tin đã lưu, o: giờ tin cũ nhất, i: giờ tin đến mới nhất, l: tin mới nhất, done }
+let summaryV = 0;
+let indexing = { indexed: 0, total: 0 };
+const sumOf = (r) => summary.get(r.id) || {};
+function latestEvent(r) {
+  const local = r.events[r.events.length - 1] || null, remote = sumOf(r).l || null;
+  if (!local) return remote;
+  if (!remote) return local;
+  return (remote.origin_server_ts || 0) > (local.origin_server_ts || 0) ? remote : local;
+}
+const roomTs = (r) => (latestEvent(r) || {}).origin_server_ts || 0;
+const lastInTs = (r) => Math.max(r.lastIn || 0, sumOf(r).i || 0);
+const readTs = (r) => Math.max(r.readTs || 0, (flags[r.id] || {}).read || 0);
+
+// Báo đã đọc:
+//  - với cổng: "đã đọc hết tới lúc này" (mọi thiết bị và nhân viên thấy giống nhau);
+//  - với máy chủ Matrix: biên nhận vào tin MỚI NHẤT THEO GIỜ, để cầu nối báo "đã xem" sang Messenger (m.read.private nếu đã tắt Thông báo đã đọc).
 // Trả về false nếu không có gì mới để báo.
 function sendReadReceipts(r) {
-  const newest = (r.events[r.events.length - 1] || {}).event_id;
-  const last = r.streamLast || newest;
-  if (!last || r.lastRead === last) return false;
-  r.lastRead = last;
-  r.unread = 0;
-  const post = (type, id) => api('POST', `${C}/rooms/${enc(r.id)}/receipt/${type}/${enc(id)}`, {}).catch(() => { r.lastRead = null; });
-  const pub = settings.sendRead && !r.mgmt;
-  if (pub && newest) post('m.read', newest);
-  if (!pub || last !== newest) post('m.read.private', last);
+  const newest = (latestEvent(r) || {}).event_id;
+  if (!isUnread(r) && r.lastRead === newest) return false;
+  r.lastRead = newest;
+  r.readTs = Math.max(Date.now(), lastInTs(r));
+  if (flags[r.id]) delete flags[r.id].unread;
+  api('POST', '/hub/rooms/flags', { rooms: [r.id], read: true }).catch(() => {});
+  if (newest) api('POST', `${C}/rooms/${enc(r.id)}/receipt/${settings.sendRead && !r.mgmt ? 'm.read' : 'm.read.private'}/${enc(newest)}`, {}).catch(() => {});
   return true;
 }
 
@@ -583,7 +600,7 @@ const fold = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,
 // Cờ dùng chung do cổng lưu: { mã phòng: { unread: true, archived: true } }
 let flags = {};
 const flagOf = (r, key) => !!(flags[r.id] && flags[r.id][key]);
-const isUnread = (r) => r.unread > 0 || flagOf(r, 'unread');
+const isUnread = (r) => lastInTs(r) > readTs(r) || flagOf(r, 'unread');
 const isArchived = (r) => flagOf(r, 'archived');
 let selecting = false;          // đang chọn nhiều đoạn chat
 const selected = new Set();
@@ -603,10 +620,9 @@ async function setFlags(ids, change) {
 function markRoomsRead(ids) {
   for (const id of ids) {
     const r = rooms.get(id);
-    if (r && r.unread) sendReadReceipts(r);
+    if (r) sendReadReceipts(r);
   }
-  const flagged = ids.filter((id) => flags[id] && flags[id].unread);
-  if (flagged.length) setFlags(flagged, { unread: false }); else renderSidebar();
+  renderSidebar();
 }
 
 function toggleMuteIds(ids, on) {
@@ -682,9 +698,9 @@ function renderSidebar() {
   const rows = all
     .filter((r) => (tab === 'archived') === isArchived(r))
     .filter((r) => (filterAcc === null || r.acc === filterAcc) && (tab !== 'unread' || isUnread(r) || r.id === current) && (tab !== 'group' || isGroup(r)))
-    .map((r) => ({ r, name: roomName(r), snip: preview(r, r.events[r.events.length - 1]) }))
+    .map((r) => ({ r, name: roomName(r), snip: preview(r, latestEvent(r)), ts: roomTs(r) }))
     .filter((x) => !q || fold(x.name).includes(q) || fold(x.snip).includes(q))
-    .sort((x, y) => y.r.ts - x.r.ts);
+    .sort((x, y) => y.ts - x.ts);
   renderSelectBar(rows.length);
 
   const list = $('list');
@@ -698,10 +714,10 @@ function renderSidebar() {
   }
   // Dòng nào không đổi thì giữ nguyên (ảnh đại diện không bị nháy mỗi lần có tin mới).
   const nodes = [];
-  for (const { r, name, snip } of rows) {
+  for (const { r, name, snip, ts } of rows) {
     const a = accOf(r.acc);
     const shown = r.typing.length ? 'Đang nhập…' : snip;
-    const when = r.ts ? '· ' + ago(r.ts) : '';
+    const when = ts ? '· ' + ago(ts) : '';
     const unread = isUnread(r);
     const sig = [name, shown, when, unread ? 1 : 0, r.id === current ? 1 : 0, muted.has(r.id) ? 1 : 0, a.n, a.name, roomAvatar(r), selecting ? (selected.has(r.id) ? 2 : 1) : 0].join('\u0001');
     const cached = rowCache.get(r.id);
@@ -780,13 +796,20 @@ function renderHistoryStatus() {
 
 async function pollHistory() {
   let data;
-  try { data = await api('GET', '/hub/status'); } catch { return; }
+  try { data = await api('GET', '/hub/status?v=' + summaryV); } catch { return; }
   historyState = data.history || [];
   const before = JSON.stringify(flags);
   flags = data.flags || {};
-  if (JSON.stringify(flags) !== before) renderSidebar();
+  let changed = JSON.stringify(flags) !== before;
+  const sum = data.summary || {};
+  for (const x of sum.rooms || []) { summary.set(x.id, x); changed = true; }
+  if (sum.v) summaryV = sum.v;
+  indexing = { indexed: sum.indexed || 0, total: sum.total || 0 };
+  if (changed) renderSidebar();
   renderHistoryStatus();
   if (panelKind === 'accounts') renderAccountsStatus();
+  if (panelKind === 'backup') renderBackup();
+  if (changed && current && !$('info').hidden) renderInfo();
 }
 
 // ------------------------------------------------ ô nổi (chọn cảm xúc, trình đơn của tin nhắn)
@@ -845,17 +868,48 @@ function openChat(id) {
   $('chat-sub').textContent = r.mgmt ? 'Phòng điều khiển — bot báo kết quả đăng nhập ở đây' : (a ? 'Trả lời bằng tài khoản ' + a.name + (isGroup(r) ? ' · Nhóm' : '') : '');
   $('chat-avatar').replaceWith(Object.assign(avatarEl(r.mgmt ? '' : roomAvatar(r), r.mgmt ? '⚙' : name, a && a.color), { id: 'chat-avatar' }));
   $('btn-info').hidden = r.mgmt;
-  if (flagOf(r, 'unread')) setFlags([id], { unread: false });
   renderMessages('bottom');
   renderTyping();
   renderSidebar();
   renderInfo();
   loadMembers(r);
-  markRead();
   updateSendButton();
   updateSecretInput();
   $('input').focus();
-  fillViewport(r);
+  const wasReady = !!(r.hist && r.hist.ready);
+  const ready = wasReady ? Promise.resolve() : loadLatest(r);
+  ready.then(() => {
+    if (current !== id) return;
+    if (!wasReady) nodeCache = new Map(); // danh sách tin vừa được thay bằng bản lấy từ cổng: dựng lại các dòng
+    renderMessages('bottom');
+    renderInfo();
+    markRead();
+    renderSidebar();
+    fillViewport(r);
+  });
+}
+
+const hasMore = (r) => !!(r.hist && r.hist.ready && r.hist.more);
+
+// Trang tin mới nhất (theo giờ) của một cuộc trò chuyện, lấy từ chỉ mục của cổng. Thay cho phần đồng bộ đã gom được,
+// vì khi sao lưu nền đang chạy thì "những sự kiện tới sau cùng" có thể là tin rất cũ.
+async function loadLatest(r) {
+  if (r.histLoading) return r.histLoading;
+  r.histLoading = (async () => {
+    try {
+      const d = await api('GET', `/hub/history?room=${enc(r.id)}&limit=60`);
+      const keep = r.events;
+      r.events = []; r.ids = new Set(); r.reactions = new Map(); r.edits = new Map();
+      for (const ev of [...(d.events || []), ...(d.edits || []), ...(d.reactions || [])]) addEvent(r, ev, false);
+      const floor = r.events.length ? r.events[0].origin_server_ts || 0 : 0;
+      for (const ev of keep) if ((ev.origin_server_ts || 0) >= floor) addEvent(r, ev, false); // tin vừa tới trong lúc chờ
+      r.hist = { ready: true, more: !!d.more };
+    } catch (err) {
+      r.hist = { ready: true, more: false, error: err.message }; // không lấy được: dùng tạm phần đã gom từ đồng bộ
+    }
+    r.histLoading = null;
+  })();
+  return r.histLoading;
 }
 
 function linkify(node, text) {
@@ -1105,7 +1159,7 @@ function readPositions(r) {
 }
 
 function whoRead(r, ev, anchor) {
-  const index = r.events.indexOf(ev);
+  const index = r.events.findIndex((e) => e.event_id === ev.event_id); // tìm theo mã: danh sách tin có thể vừa được tải lại
   const pos = readPositions(r);
   const people = [...r.members.entries()].filter(([u, m]) => u !== me && !isBot(u) && u !== ev.sender && m.membership === 'join').map(([u]) => u);
   for (const u of pos.keys()) if (!people.includes(u) && u !== ev.sender) people.push(u);
@@ -1124,6 +1178,7 @@ function whoRead(r, ev, anchor) {
 
 const byKey = (ev) => { const b = byOf(ev); return b ? b.id : ''; };
 const GAP = 20 * 60e3, RUN = 5 * 60e3;
+let autoScrollAt = 0;
 
 function renderMessages(mode) {
   const r = rooms.get(current);
@@ -1135,13 +1190,13 @@ function renderMessages(mode) {
   const group = isGroup(r);
   const nodes = [];
   if (r.loadingOlder) nodes.push(note('top', 'top-note', 'Đang tải tin nhắn cũ…'));
-  else if (r.prev === null && evs.length) nodes.push(note('top', 'top-note', 'Đầu cuộc trò chuyện'));
+  else if (r.hist && r.hist.ready && !r.hist.more && evs.length) nodes.push(note('top', 'top-note', 'Đầu cuộc trò chuyện'));
 
   // "Đã xem": tin gửi đi mới nhất mà người kia đã đọc tới.
   let seenIdx = -1, seenTs = 0;
   for (const s of r.seen.values()) { seenTs = Math.max(seenTs, s.ts); const i = evs.findIndex((e) => e.event_id === s.id); if (i > seenIdx) seenIdx = i; }
   let lastOut = -1;
-  for (let i = evs.length - 1; i >= 0; i--) { if (evs[i].gone || isSystem(r, evs[i])) continue; if (evs[i].sender === me) lastOut = i; break; }
+  for (let i = evs.length - 1; i >= 0; i--) { if (isGone(evs[i], contentOf(r, evs[i])) || isSystem(r, evs[i])) continue; if (evs[i].sender === me) lastOut = i; break; }
   const seenAt = lastOut >= 0 && !r.mgmt && !group && (seenIdx >= lastOut || (seenTs && seenTs >= evs[lastOut].origin_server_ts)) ? lastOut : -1;
   // Nhóm: ảnh nhỏ của từng người nằm dưới tin cuối cùng mà người đó đã xem.
   const readersAt = new Map();
@@ -1190,13 +1245,14 @@ function renderMessages(mode) {
     if (!c || c.sig !== sig) { c = Object.assign(buildMsg(r, ev, o), { sig }); nodeCache.set(ev.event_id, c); }
     return c.node;
   });
-  if (!evs.length) list.push(note('empty', 'top-note', r.prev ? 'Đang tải…' : 'Chưa có tin nhắn nào.'));
+  if (!evs.length) list.push(note('empty', 'top-note', !(r.hist && r.hist.ready) ? 'Đang tải…' : 'Chưa có tin nhắn nào.'));
 
   // Chỉ thêm / bớt những dòng thay đổi, để video đang phát và vị trí cuộn không bị ảnh hưởng.
   let cur = box.firstChild;
   for (const node of list) { if (node === cur) cur = cur.nextSibling; else box.insertBefore(node, cur); }
   while (cur) { const next = cur.nextSibling; cur.remove(); cur = next; }
 
+  autoScrollAt = Date.now(); // trang tự chỉnh vị trí cuộn: đừng coi đó là người dùng cuộn (kẻo đóng mất ô đang mở)
   if (mode === 'bottom' || (mode !== 'keep' && nearBottom)) box.scrollTop = box.scrollHeight;
   else if (mode === 'keep') box.scrollTop = box.scrollHeight - fromBottom; // vừa chèn tin cũ lên trên: giữ nguyên chỗ đang xem
   $('chat-search-count').textContent = q ? (chatHits.length ? `${chatHitAt + 1}/${chatHits.length}` : 'Không thấy') : '';
@@ -1212,27 +1268,27 @@ function renderTyping() {
 }
 
 async function loadOlder(r) {
-  if (r.loadingOlder || !r.prev) return false;
+  if (r.loadingOlder || !hasMore(r)) return false;
   r.loadingOlder = true;
   if (r.id === current) renderMessages('keep');
   let got = 0;
   try {
-    const filter = enc(JSON.stringify({ lazy_load_members: true }));
-    const data = await api('GET', `${C}/rooms/${enc(r.id)}/messages?dir=b&limit=60&from=${enc(r.prev)}&filter=${filter}`);
-    for (const ev of data.state || []) if (ev.type === 'm.room.member' && !r.members.has(ev.state_key)) applyState(r, ev);
-    for (const ev of data.chunk || []) if (addEvent(r, ev, true)) got++;
-    r.events.sort((a, b) => (a.origin_server_ts || 0) - (b.origin_server_ts || 0)); // giữ đúng thứ tự thời gian (sắp xếp ổn định)
-    r.prev = data.end && (data.chunk || []).length ? data.end : null;
+    const first = r.events[0];
+    const d = await api('GET', `/hub/history?room=${enc(r.id)}&limit=60` + (first ? `&before=${first.origin_server_ts || 0}&beforeId=${enc(first.event_id)}` : ''));
+    for (const ev of d.events || []) if (addEvent(r, ev, true)) got++;
+    for (const ev of [...(d.edits || []), ...(d.reactions || [])]) addEvent(r, ev, false);
+    r.events.sort((a, b) => (a.origin_server_ts || 0) - (b.origin_server_ts || 0) || (a.event_id < b.event_id ? -1 : 1)); // đúng thứ tự thời gian
+    r.hist.more = !!d.more && got > 0;
   } catch { /* cuộn lần nữa sẽ thử lại */ }
   r.loadingOlder = false;
   if (r.id === current) renderMessages('keep');
-  return got > 0 || !!r.prev;
+  return got > 0 || hasMore(r);
 }
 
 // Sau khi mở: tải thêm tin cũ cho tới khi khung chat đầy (cuộn được).
 async function fillViewport(r) {
   const box = $('messages');
-  for (let i = 0; i < 6 && r.id === current && r.prev && box.scrollHeight <= box.clientHeight + 200; i++) {
+  for (let i = 0; i < 6 && r.id === current && hasMore(r) && box.scrollHeight <= box.clientHeight + 200; i++) {
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
     if (!(await loadOlder(r))) break;
     if (atBottom && r.id === current) box.scrollTop = box.scrollHeight;
@@ -1242,7 +1298,7 @@ async function fillViewport(r) {
 async function jumpTo(id) {
   const r = rooms.get(current);
   if (!r) return;
-  for (let i = 0; i < 8 && !r.events.some((e) => e.event_id === id) && r.prev; i++) await loadOlder(r);
+  for (let i = 0; i < 8 && !r.events.some((e) => e.event_id === id) && hasMore(r); i++) await loadOlder(r);
   const c = nodeCache.get(id);
   if (!c || !c.node.isConnected) return;
   c.node.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -1404,6 +1460,8 @@ function renderInfo() {
       body.append(row);
     };
     if (a) line('Tài khoản nhận', a.name);
+    const sm = sumOf(r);
+    if (sm.n) line('Đã lưu', `${num(sm.n)} tin · cũ nhất ${new Date(sm.o).toLocaleDateString('vi-VN')}` + (sm.done ? '' : ' (đang đếm…)'));
     if (fbId(r)) line('Mã Facebook', fbId(r));
     if (threadUrl(r)) line('Mở trên Facebook', 'Messenger ↗', threadUrl(r));
     if (isGroup(r)) {
@@ -1428,7 +1486,7 @@ function renderInfo() {
         for (const u of linksIn(c.body)) { if (seen.has(u)) continue; seen.add(u); const l = el('a', 'link-item'); l.href = u; l.target = '_blank'; l.rel = 'noopener noreferrer'; l.append(icon('link', 16), el('span', null, u)); list.append(l); }
       }
       body.append(seen.size ? list : el('p', 'hint', 'Chưa thấy liên kết nào trong các tin đã tải.'));
-      if (r.prev) { const b = el('button', 'ghost-btn small', 'Tải thêm tin cũ để tìm tiếp'); b.onclick = async () => { b.disabled = true; await loadOlder(r); renderInfo(); }; body.append(b); }
+      if (hasMore(r)) { const b = el('button', 'ghost-btn small', 'Tải thêm tin cũ để tìm tiếp'); b.onclick = async () => { b.disabled = true; await loadOlder(r); renderInfo(); }; body.append(b); }
       return;
     }
     if (!r.att || r.att.end === undefined) { loadAttachments(r); body.append(el('p', 'hint', 'Đang tải…')); return; }
@@ -1552,11 +1610,41 @@ function renderAccounts() {
       catch (err) { historyAuto.delete(a.n); msg.className = 'hint warn'; msg.textContent = err.message; }
       doLogin.disabled = false;
     };
+    // Tài khoản đang đăng nhập sẵn: nhập mã PIN để cầu nối mở kho tin nhắn mã hóa, không cần đăng nhập lại.
+    const restore = el('button', 'ghost-btn', 'Khôi phục tin mã hóa bằng mã PIN');
+    restore.onclick = async () => {
+      const code = pin.value.trim();
+      if (!/^\d{6}$/.test(code)) { msg.className = 'hint warn'; msg.textContent = 'Điền mã PIN Messenger 6 số vào ô phía trên trước.'; return; }
+      restore.disabled = true; msg.className = 'hint'; msg.textContent = 'Đang hỏi cầu nối…';
+      try {
+        const id = await ensureMgmt(a);
+        const room2 = rooms.get(id);
+        const seen = new Set(room2.ids);
+        await sendText(id, '!fb list-logins');
+        let loginId = '', none = false;
+        for (let i = 0; i < 40 && !loginId && !none; i++) {
+          await sleep(500);
+          for (const e of room2.events) {
+            if (seen.has(e.event_id) || !isBot(e.sender)) continue;
+            const text = String((e.content || {}).body || '');
+            const m = /^\* `(.+?)` \(/m.exec(text);
+            if (m) loginId = m[1]; else if (/not logged in/i.test(text)) none = true;
+          }
+        }
+        if (!loginId) throw new Error(none ? 'Tài khoản này chưa đăng nhập. Hãy đăng nhập bằng cookie trước.' : 'Cầu nối không trả lời. Thử lại sau ít giây.');
+        pin.value = '';
+        historyAuto.set(a.n, { pin: code, choice: false, until: Date.now() + 5 * 60e3 });
+        await sendText(id, `!fb relogin ${loginId} messenger-history-restore`);
+        msg.textContent = '';
+        openChat(id);
+      } catch (err) { historyAuto.delete(a.n); msg.className = 'hint warn'; msg.textContent = err.message; }
+      restore.disabled = false;
+    };
     const check = el('button', 'ghost-btn', 'Kiểm tra đăng nhập');
     check.onclick = () => botCommand(a, '!fb list-logins').catch((err) => { msg.className = 'hint warn'; msg.textContent = err.message; });
     const open = el('button', 'ghost-btn', 'Mở phòng điều khiển');
     open.onclick = () => ensureMgmt(a).then(openChat, (err) => { msg.className = 'hint warn'; msg.textContent = err.message; });
-    btns.append(doLogin, check, open, msg);
+    btns.append(doLogin, restore, check, open, msg);
     card.append(h, status, proxy, ta, pinL, pinHint, btns);
     body.append(card);
   }
@@ -1740,6 +1828,59 @@ function renderSettings() {
   body.append(cssCard);
 }
 
+// ------------------------------------------------ tình trạng sao lưu
+
+let backupSort = 'few';
+function renderBackup() {
+  $('panel-title').textContent = 'Tình trạng sao lưu';
+  const body = $('panel-body');
+  const scroll = $('panel').scrollTop;
+  body.replaceChildren();
+  const card = el('div', 'card');
+  card.append(el('h3', null, 'Sao lưu nền'));
+  card.append(el('p', 'hint', 'Cầu nối tự lấy thêm tin nhắn cũ, khoảng 100 tin mỗi 20 giây, lần lượt cho từng cuộc trò chuyện cho tới khi hết lịch sử. Tài khoản nhiều tin mất vài giờ đến vài ngày, và máy phải bật trong lúc đó. Bảng dưới cho biết mỗi cuộc trò chuyện đã lưu được bao nhiêu tin và lùi về tới ngày nào.'));
+  const active = historyState.filter((h) => h.idleMs < HISTORY_QUIET);
+  for (const h of historyState) {
+    const a = accOf(h.n);
+    const on = h.idleMs < HISTORY_QUIET;
+    card.append(el('p', 'hint' + (on ? '' : ' ok'), `${a ? a.name : 'FB ' + h.n}: ${on ? 'đang tải' : 'không còn tin cũ nào về trong 5 phút qua'} · ${h.more ? 'hơn ' : ''}${num(h.old)} tin cũ đã về từ lúc khởi động`));
+  }
+  if (!historyState.length) card.append(el('p', 'hint', 'Từ lúc khởi động chưa có tin cũ nào về. Nếu vừa bật sao lưu nền, tin cũ bắt đầu về sau khoảng một phút.'));
+  if (indexing.total && indexing.indexed < indexing.total) card.append(el('p', 'hint', `Đang đếm lại tin đã lưu: ${indexing.indexed}/${indexing.total} cuộc trò chuyện. Số liệu trong bảng còn tăng.`));
+  card.append(el('p', 'hint', 'Tin của cuộc trò chuyện mã hóa đầu cuối chỉ về khi đã nhập mã PIN Messenger (mục Tài khoản & cầu nối). Trang không biết bên Facebook có tổng cộng bao nhiêu tin, nên “đủ hay chưa” phải so ngày cũ nhất ở đây với Messenger.'));
+  body.append(card);
+
+  const rows = visibleRooms().map((r) => ({ r, s: sumOf(r), name: roomName(r) }));
+  const sorters = { few: (x, y) => (x.s.n || 0) - (y.s.n || 0), recent: (x, y) => (y.s.o || 0) - (x.s.o || 0), name: (x, y) => x.name.localeCompare(y.name, 'vi') };
+  rows.sort(sorters[backupSort]);
+  const total = rows.reduce((n, x) => n + (x.s.n || 0), 0);
+  const list = el('div', 'card');
+  const head = el('h3');
+  head.append(el('span', null, `${num(rows.length)} cuộc trò chuyện · ${num(total)} tin đã lưu`));
+  list.append(head);
+  const tools = el('div', 'row-btns');
+  for (const [k, label] of [['few', 'Ít tin trước'], ['recent', 'Lùi ít nhất trước'], ['name', 'Theo tên']]) {
+    const b = el('button', k === backupSort ? 'primary-btn' : 'ghost-btn', label); b.onclick = () => { backupSort = k; renderBackup(); }; tools.append(b);
+  }
+  list.append(tools);
+  const table = el('div', 'backup-table');
+  const hrow = el('div', 'backup-row head');
+  hrow.append(el('span', null, 'Cuộc trò chuyện'), el('span', null, 'Tài khoản'), el('span', null, 'Số tin'), el('span', null, 'Tin cũ nhất'), el('span', null, 'Tin mới nhất'));
+  table.append(hrow);
+  const day = (ts) => (ts ? new Date(ts).toLocaleDateString('vi-VN') : '—');
+  for (const { r, s: sm, name } of rows) {
+    const a = accOf(r.acc);
+    const row = el('button', 'backup-row'); row.type = 'button';
+    row.append(el('span', 'backup-name', name), el('span', null, a ? a.name : ''), el('span', null, num(sm.n || 0) + (sm.done === false ? '+' : '')), el('span', null, day(sm.o)), el('span', null, day((sm.l || {}).origin_server_ts)));
+    row.onclick = () => openChat(r.id);
+    table.append(row);
+  }
+  list.append(table);
+  body.append(list);
+  $('panel').scrollTop = scroll;
+  void active;
+}
+
 function openPanel(kind) {
   stopTyping();
   panelKind = kind;
@@ -1747,7 +1888,7 @@ function openPanel(kind) {
   show('panel');
   panelKind = kind;
   $('panel-body').replaceChildren();
-  if (kind === 'accounts') renderAccounts(); else if (kind === 'staff') renderStaff(); else renderSettings();
+  if (kind === 'accounts') renderAccounts(); else if (kind === 'staff') renderStaff(); else if (kind === 'backup') renderBackup(); else renderSettings();
   renderSidebar();
 }
 
@@ -1799,8 +1940,8 @@ async function init() {
   $('chat-search-more').onclick = async () => {
     const r = rooms.get(current); if (!r) return;
     const b = $('chat-search-more'); b.disabled = true; b.textContent = 'Đang tải…';
-    for (let i = 0; i < 5 && r.prev; i++) await loadOlder(r);
-    b.disabled = false; b.textContent = r.prev ? 'Tìm thêm trong tin cũ' : 'Đã tải hết tin cũ';
+    for (let i = 0; i < 5 && hasMore(r); i++) await loadOlder(r);
+    b.disabled = false; b.textContent = hasMore(r) ? 'Tìm thêm trong tin cũ' : 'Đã tải hết tin cũ';
     renderMessages('keep');
   };
   $('reply-cancel').onclick = () => setReply(null);
@@ -1851,7 +1992,7 @@ async function init() {
 
   // cuộn lên đầu thì tự tải tin cũ hơn
   const box = $('messages');
-  box.addEventListener('scroll', () => { closeFloat(); const r = rooms.get(current); if (r && r.prev && !r.loadingOlder && box.scrollTop < 240) loadOlder(r); }, { passive: true });
+  box.addEventListener('scroll', () => { if (Date.now() - autoScrollAt > 200) closeFloat(); const r = rooms.get(current); if (r && hasMore(r) && !r.loadingOlder && box.scrollTop < 240) loadOlder(r); }, { passive: true });
 
   window.addEventListener('focus', markRead);
   window.addEventListener('resize', () => { closeFloat(); renderInfo(); });
@@ -1869,10 +2010,11 @@ async function init() {
   });
   setInterval(() => { if (!document.hidden) renderSidebar(); }, 60e3); // "1 phút", "2 phút"… tự cập nhật
 
+  await pollHistory(); // tin mới nhất và mốc đã đọc của từng cuộc trò chuyện, trước khi vẽ danh sách
   renderSidebar();
   syncLoop();
-  pollHistory();
   setInterval(() => { if (!document.hidden) pollHistory(); }, 10e3);
+  $('btn-backup').onclick = () => openPanel('backup');
 }
 
 init();

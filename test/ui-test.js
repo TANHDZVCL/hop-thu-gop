@@ -27,6 +27,7 @@ const shot = (page, name) => (shots ? page.screenshot({ path: path.join(shots, n
     await page.goto(URL_);
     return page;
   };
+  const rowOfName = (name, acc) => page.locator(`#list .row:has(.row-acc:text-is("${acc}")):has(.row-name:text-is("${name}"))`);
   const signIn = async (page, user, pass) => {
     await page.fill('#login-user', user);
     await page.fill('#login-pass', pass);
@@ -81,11 +82,25 @@ const shot = (page, name) => (shots ? page.screenshot({ path: path.join(shots, n
   await page.waitForSelector('#messages .msg.out:not(:has(.bubble.gone)) .msg-meta:has-text("Đã xem")', { timeout: 10000 });
   assert.strictEqual(await page.locator('#messages .msg-meta:has-text("Đã xem")').count(), 1, '"Đã xem" chỉ nằm dưới tin gửi đi mới nhất');
   assert.strictEqual(await page.locator('#messages .bubble:has-text("Tin cũ số 1")').first().isVisible().catch(() => false), false, 'tin rất cũ chưa tải ngay');
+  // sao lưu nền: một tin cũ về SAU tin mới không được chen xuống cuối, không đổi dòng xem trước, không thành chưa đọc
+  const dmIndex = String(made['1'].findIndex(([id]) => id === extra.dm));
+  const lastBefore = await page.locator('#messages .msg .bubble').last().textContent();
+  const snippetBefore = await page.locator('#list .row.active .row-snippet').textContent();
+  const OLD_TEXT = 'Tin của năm ngoái vừa được sao lưu về';
+  execFileSync('python3', [path.join(__dirname, 'simulate.py'), 'old', '1', dmIndex, OLD_TEXT, String(60 * 24 * 400)]);
+  await page.waitForTimeout(3000);
+  assert.strictEqual(await page.locator(`#messages .bubble:text-is("${OLD_TEXT}")`).count(), 0, 'tin cũ nằm ngoài phần đang xem nên chưa hiện');
+  assert.strictEqual(await page.locator('#messages .msg .bubble').last().textContent(), lastBefore, 'tin cũ không chen xuống cuối');
+  assert.strictEqual(await page.locator('#list .row.active .row-snippet').textContent(), snippetBefore, 'dòng xem trước ở danh sách vẫn là tin mới nhất');
+  assert.strictEqual(await page.locator('#list .row.active.unread').count(), 0, 'tin cũ không làm cuộc trò chuyện thành chưa đọc');
+  await page.waitForSelector('#info .info-line:has-text("Đã lưu"):has-text("tin")', { timeout: 15000 });
   await page.evaluate(() => { document.getElementById('messages').scrollTop = 0; });
   for (let i = 0; i < 6 && !(await page.locator('#messages .top-note:has-text("Đầu cuộc trò chuyện")').count()); i++) { await page.waitForTimeout(700); await page.evaluate(() => { document.getElementById('messages').scrollTop = 0; }); }
   await page.waitForSelector('#messages .bubble:text-is("Tin cũ số 1")');
+  assert.strictEqual(await page.locator('#messages .msg .bubble').first().textContent(), OLD_TEXT, 'lùi tới cùng thì tin cũ nhất nằm trên đầu');
   await page.evaluate(() => { const b = document.getElementById('messages'); b.scrollTop = b.scrollHeight; });
   console.log('✓ trò chuyện riêng: liên kết trang cá nhân, trích dẫn trả lời, cảm xúc, "Đã xem"; cuộn lên đầu tự tải hết tin cũ');
+  console.log('✓ sao lưu nền: tin cũ về sau nằm đúng chỗ theo thời gian; tin mới nhất, dòng xem trước và "chưa đọc" không bị ảnh hưởng');
 
   // thả rồi bỏ cảm xúc
   const target = page.locator('.msg.in:has(.bubble:text-is("em gửi link ạ"))');
@@ -303,6 +318,26 @@ const shot = (page, name) => (shots ? page.screenshot({ path: path.join(shots, n
   await page.waitForSelector('#panel-body .card:has-text("FB 2") .warn:has-text("Mã PIN phải gồm đúng 6 chữ số")');
   await page.fill('#panel-body .card:has-text("FB 2") textarea', '');
   console.log('✓ mã PIN Messenger: trang tự trả lời bot (restore + mã PIN, hoặc skip), mã PIN được che và chỉ gửi một lần; sai định dạng thì không gửi');
+
+  // ---- khôi phục tin mã hóa cho tài khoản đang đăng nhập: phải có mã PIN; tài khoản chưa đăng nhập thì báo rõ
+  await page.click('#panel-body .card:has-text("FB 2") >> text=Khôi phục tin mã hóa bằng mã PIN');
+  await page.waitForSelector('#panel-body .card:has-text("FB 2") .warn:has-text("Điền mã PIN Messenger 6 số")');
+  await page.fill('#panel-body .card:has-text("FB 2") input.pin-input', '135790');
+  await page.click('#panel-body .card:has-text("FB 2") >> text=Khôi phục tin mã hóa bằng mã PIN');
+  await page.waitForSelector('#panel-body .card:has-text("FB 2") .warn:has-text("chưa đăng nhập")', { timeout: 30000 });
+  assert.strictEqual(await page.evaluate(() => historyAuto.has(2)), false, 'không giữ mã PIN khi không dùng được');
+  await page.fill('#panel-body .card:has-text("FB 2") input.pin-input', '');
+  // ---- trang Tình trạng sao lưu
+  await page.click('#btn-backup');
+  await page.waitForSelector('#panel-title:text-is("Tình trạng sao lưu")');
+  await page.waitForFunction(() => document.querySelectorAll('#panel-body button.backup-row').length >= 10);
+  const maiAnh = page.locator('#panel-body button.backup-row:has(.backup-name:text-is("Mai Anh"))');
+  assert.ok(Number((await maiAnh.locator('span >> nth=2').textContent()).replace(/\D/g, '')) >= 80, 'ghi đúng số tin đã lưu');
+  await page.click('#panel-body >> text=Theo tên');
+  await shot(page, 'h2-backup.png');
+  await maiAnh.click();
+  await page.waitForSelector('#chat-name:text-is("Mai Anh")');
+  console.log('✓ khôi phục tin mã hóa đòi mã PIN và báo rõ khi tài khoản chưa đăng nhập; trang Tình trạng sao lưu liệt kê số tin và ngày cũ nhất');
 
   // ---- chủ tạo nhân viên
   await page.click('#btn-staff');

@@ -111,6 +111,13 @@ svg.ic { display: block; flex: none; }
 .tabs { flex-wrap: wrap; }
 .list-empty { padding: 28px 16px; color: var(--muted); text-align: center; }
 .side-foot { display: flex; justify-content: space-between; gap: 10px; padding: 6px 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.8em; }
+.foot-link { flex: none; padding: 0; border: 0; background: none; color: var(--accent); font-size: 1em; text-decoration: underline; }
+.backup-table { margin-top: 10px; display: flex; flex-direction: column; }
+.backup-row { display: grid; grid-template-columns: minmax(0, 2.2fr) 0.8fr 0.7fr 1fr 1fr; gap: 8px; align-items: center; padding: 7px 8px; border: 0; border-top: 1px solid var(--border); background: none; text-align: left; font-size: 0.92em; }
+.backup-row.head { border-top: 0; color: var(--muted); font-weight: 600; }
+button.backup-row:hover { background: color-mix(in srgb, var(--panel-2) 60%, transparent); }
+.backup-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.conn { flex: 1; }
 .conn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .whoami { flex: none; font-weight: 600; }
 .conn.bad { color: var(--danger); }

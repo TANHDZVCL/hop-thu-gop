@@ -110,7 +110,7 @@ def read_accounts():
 
 def read_site():
     """site.txt: tên miền của trang chat khi chạy trên VPS. Không có tên miền thì chỉ mở trên chính máy này."""
-    site = {'domain': '', 'history': '200'}
+    site = {'domain': '', 'history': '200', 'backup': 'on'}
     path = os.path.join(ROOT, 'site.txt')
     if not os.path.exists(path):
         return site
@@ -130,6 +130,9 @@ def read_site():
     if not re.match(r'^\d{1,5}$', site['history']) or int(site['history']) > 20000:
         die('site.txt: "history" phải là một số từ 0 đến 20000 (số tin nhắn cũ tải về cho mỗi cuộc trò chuyện)')
     site['history'] = int(site['history'])
+    if site['backup'].lower() not in ('on', 'off'):
+        die('site.txt: "backup" phải là on hoặc off')
+    site['backup'] = site['backup'].lower() == 'on' and site['history'] > 0
     return site
 
 
@@ -259,6 +262,13 @@ def bridge_config(template, acc, tokens, state, site):
     set_key(lines, ['backfill', 'enabled'], y(site['history'] > 0))
     # Số tin nhắn cũ tải về khi một cuộc trò chuyện xuất hiện lần đầu (máy chủ Matrix thường không chèn thêm lịch sử về sau được).
     set_key(lines, ['backfill', 'max_initial_messages'], str(site['history']))
+    # Sao lưu nền: cầu nối cứ 20 giây lấy thêm 100 tin cũ hơn, lần lượt cho từng cuộc trò chuyện, tới khi hết lịch sử.
+    # Tin cũ về SAU tin mới; cổng (gateway) xếp lại theo thời gian và tự tính "chưa đọc", nên không cần cầu nối đánh dấu đã đọc.
+    set_key(lines, ['backfill', 'queue', 'enabled'], y(site['backup']))
+    set_key(lines, ['backfill', 'queue', 'batch_size'], '100')
+    set_key(lines, ['backfill', 'queue', 'batch_delay'], '20')
+    set_key(lines, ['backfill', 'queue', 'max_batches'], '-1')
+    set_key(lines, ['backfill', 'unread_hours_threshold'], '0' if site['backup'] else '720')
     set_key(lines, ['proxy', 'url'], y(acc['proxy']['url']) if acc['proxy'] else 'null')
     set_block(lines, ['double_puppet', 'servers'], {})
     set_block(lines, ['double_puppet', 'secrets'], {SERVER: 'as_token:' + state['doublepuppet']['as_token']})

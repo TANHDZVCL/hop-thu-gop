@@ -21,7 +21,13 @@ RUN git init -q . \
 #    và giữ phần đã tải nếu hết giờ chờ;
 #  - cuộc trò chuyện mã hóa đầu cuối chờ bạn nhập mã PIN (tối đa 5 phút) rồi mới tải tin cũ từ kho mã hóa.
 COPY web-host.patch history.patch /tmp/
+# Sao lưu nền: thư viện của cầu nối (mautrix-go) từ chối khởi động khi bật hàng đợi tải ngược lịch sử mà máy chủ Matrix
+# không hỗ trợ chèn lịch sử. Gói này tự xếp tin theo thời gian ở cổng (gateway), nên bỏ đúng một phép kiểm tra đó.
+# Lệnh grep bảo đảm dòng cần sửa còn đúng như đã thử; không khớp thì dừng dựng thay vì dựng ra bản sai.
 RUN git apply /tmp/web-host.patch /tmp/history.patch \
+ && go mod vendor \
+ && sed -i 's/br.Config.Backfill.Queue.AnyEnabled() \&\& !br.SpecVersions.Supports(mautrix.BeeperFeatureBatchSending)/false/' vendor/maunium.net/go/mautrix/bridgev2/matrix/connector.go \
+ && grep -q '} else if false {' vendor/maunium.net/go/mautrix/bridgev2/matrix/connector.go \
  && go test ./pkg/messagix/endpoints/ \
  && ./build-fb.sh
 

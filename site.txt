@@ -11,3 +11,8 @@ domain =
 # Số càng lớn thì lần đăng nhập đầu càng lâu và Facebook càng dễ nghi ngờ (tải dồn dập). Nên tăng từ từ: 200 → 500 → 1000.
 # Chỉ áp dụng cho cuộc trò chuyện CHƯA có trong hộp thư; cuộc đã có thì giữ nguyên. Đặt 0 để không tải tin cũ.
 history = 200
+
+# Sao lưu nền toàn bộ tin nhắn cũ: on = cầu nối cứ 20 giây lấy thêm 100 tin cũ hơn, lần lượt cho từng cuộc trò chuyện,
+# chạy ngầm tới khi hết lịch sử (tài khoản nhiều tin mất vài giờ đến vài ngày; máy phải bật). off = chỉ lấy "history" tin lúc đăng nhập.
+# Kéo toàn bộ lịch sử là hành vi Facebook dễ để ý hơn dùng bình thường. Đổi xong chạy lại start.bat / ./start.sh.
+backup = on
