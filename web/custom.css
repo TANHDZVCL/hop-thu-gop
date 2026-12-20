@@ -1,0 +1,10 @@
+/* custom.css — CSS riêng của bạn cho giao diện chat. Sửa xong chỉ cần tải lại trang (F5).
+   Các biến hay dùng: --bg --panel --panel-2 --text --muted --border --accent
+                      --bubble-in --bubble-out --bubble-out-text --radius --font --sidebar-w --avatar
+
+   Ví dụ (bỏ dấu chú thích để dùng):
+
+:root { --font: "Be Vietnam Pro", "Segoe UI", sans-serif; --sidebar-w: 400px; }
+.msg.out .bubble { background: linear-gradient(135deg, #6366f1, #ec4899); }
+.row-acc { display: none; }
+*/

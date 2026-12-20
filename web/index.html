@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'">
+  <title>Hộp Thư Gộp</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="custom.css">
+  <style id="user-css"></style>
+</head>
+<body>
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="on">
+      <h1>Hộp thư gộp</h1>
+      <p class="hint">Đăng nhập bằng tài khoản do chủ cấp.</p>
+      <label>Tên đăng nhập<input id="login-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+      <label>Mật khẩu<input id="login-pass" name="password" type="password" autocomplete="current-password" required></label>
+      <p id="login-msg" class="hint warn" hidden></p>
+      <button class="primary-btn" type="submit">Đăng nhập</button>
+    </form>
+  </section>
+
+  <aside id="sidebar">
+    <header class="side-head">
+      <h1>Đoạn chat <span id="total-unread" class="badge" hidden></span></h1>
+      <div class="head-actions">
+        <button id="btn-staff" class="icon-btn" data-icon="users" title="Nhân viên" hidden></button>
+        <button id="btn-accounts" class="icon-btn" data-icon="user" title="Tài khoản &amp; cầu nối" hidden></button>
+        <button id="btn-settings" class="icon-btn" data-icon="settings" title="Cài đặt"></button>
+      </div>
+    </header>
+    <div class="search-wrap">
+      <span class="search-icon" data-icon="search"></span>
+      <input id="search" type="search" placeholder="Tìm kiếm cuộc trò chuyện" autocomplete="off" spellcheck="false">
+    </div>
+    <div id="chips" class="chips"></div>
+    <div id="tabs" class="tabs">
+      <button class="tab active" data-tab="all">Tất cả</button>
+      <button class="tab" data-tab="unread">Chưa đọc</button>
+      <button class="tab" data-tab="group">Nhóm</button>
+      <button class="tab" data-tab="archived">Lưu trữ</button>
+    </div>
+    <div id="select-bar" class="select-bar" hidden></div>
+    <div id="history-status" class="history-status" hidden></div>
+    <div id="list" class="list"></div>
+    <footer class="side-foot"><span id="conn" class="conn">Đang kết nối…</span><span id="whoami" class="whoami"></span></footer>
+  </aside>
+
+  <main id="main">
+    <section id="empty" class="empty">
+      <div class="empty-card">
+        <h2>Chọn một cuộc trò chuyện</h2>
+        <p id="empty-text">Tin nhắn của mọi tài khoản nằm ở danh sách bên trái.</p>
+        <button id="empty-accounts" class="primary-btn" hidden>Tài khoản &amp; cầu nối</button>
+      </div>
+    </section>
+
+    <section id="chat" class="chat" hidden>
+      <header class="chat-head">
+        <div id="chat-avatar" class="avatar"></div>
+        <div class="chat-title">
+          <div id="chat-name" class="chat-name"></div>
+          <div id="chat-sub" class="chat-sub"></div>
+        </div>
+        <div class="chat-actions">
+          <button id="btn-search-chat" class="icon-btn accent" data-icon="search" title="Tìm trong cuộc trò chuyện"></button>
+          <button id="btn-info" class="icon-btn accent" data-icon="info" title="Thông tin về cuộc trò chuyện"></button>
+        </div>
+      </header>
+      <div id="chat-search" class="chat-search" hidden>
+        <span class="search-icon" data-icon="search"></span>
+        <input id="chat-search-input" type="search" placeholder="Tìm trong cuộc trò chuyện này" autocomplete="off" spellcheck="false">
+        <span id="chat-search-count" class="chat-search-count"></span>
+        <button id="chat-search-prev" class="icon-btn small" data-icon="up" title="Kết quả cũ hơn"></button>
+        <button id="chat-search-next" class="icon-btn small" data-icon="down" title="Kết quả mới hơn"></button>
+        <button id="chat-search-more" class="ghost-btn small">Tìm thêm trong tin cũ</button>
+        <button id="chat-search-close" class="icon-btn small" data-icon="x" title="Đóng tìm kiếm"></button>
+      </div>
+      <div class="messages-wrap">
+        <div id="messages" class="messages"></div>
+        <div id="drop-hint" class="drop-hint" hidden>Thả vào đây để gửi</div>
+      </div>
+      <div id="typing" class="typing" hidden></div>
+      <div id="reply-bar" class="reply-bar" hidden>
+        <div class="reply-bar-text"><div id="reply-bar-title" class="reply-bar-title"></div><div id="reply-bar-body" class="reply-bar-body"></div></div>
+        <button id="reply-cancel" class="icon-btn small" data-icon="x" title="Bỏ trả lời"></button>
+      </div>
+      <form id="composer" class="composer">
+        <input id="file" type="file" multiple hidden>
+        <button type="button" id="btn-attach" class="icon-btn accent" data-icon="image" title="Gửi ảnh / video / tệp"></button>
+        <div class="input-wrap">
+          <textarea id="input" rows="1" placeholder="Aa"></textarea>
+          <button type="button" id="btn-emoji" class="icon-btn small accent" data-icon="smile" title="Biểu tượng cảm xúc"></button>
+        </div>
+        <button type="submit" id="btn-send" class="icon-btn accent" data-icon="like" title="Gửi 👍"></button>
+        <div id="emoji-pop" class="emoji-pop" hidden></div>
+      </form>
+    </section>
+
+    <section id="panel" class="panel" hidden>
+      <div class="panel-head">
+        <h2 id="panel-title"></h2>
+        <button id="btn-close-panel" class="primary-btn">Xong</button>
+      </div>
+      <div id="panel-body"></div>
+    </section>
+  </main>
+
+  <aside id="info" class="info" hidden></aside>
+
+  <div id="lightbox" class="lightbox" hidden>
+    <button id="lightbox-close" class="icon-btn" data-icon="x" title="Đóng"></button>
+    <a id="lightbox-save" class="icon-btn" data-icon="download" title="Tải về"></a>
+    <img id="lightbox-img" alt="">
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

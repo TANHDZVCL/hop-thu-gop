@@ -1,0 +1,13 @@
+# Chạy trên VPS như một trang web: ghi tên miền đã trỏ về VPS vào dòng dưới, ví dụ
+#     domain = chat.tenmien.com
+# Trang chat sẽ mở ở https://chat.tenmien.com (tự xin chứng chỉ HTTPS, cần mở cổng 80 và 443).
+#
+# Để trống: trang chat chỉ mở trên chính máy này ở http://localhost:8765
+# Sửa file này xong thì chạy lại start.bat (Windows) hoặc ./start.sh (Linux/VPS).
+
+domain =
+
+# Số tin nhắn cũ tải về cho MỖI cuộc trò chuyện khi nó xuất hiện lần đầu (lúc đăng nhập tài khoản Facebook).
+# Số càng lớn thì lần đăng nhập đầu càng lâu và Facebook càng dễ nghi ngờ (tải dồn dập). Nên tăng từ từ: 200 → 500 → 1000.
+# Chỉ áp dụng cho cuộc trò chuyện CHƯA có trong hộp thư; cuộc đã có thì giữ nguyên. Đặt 0 để không tải tin cũ.
+history = 200

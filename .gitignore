@@ -1,0 +1,6 @@
+# Dữ liệu và cấu hình sinh ra trên từng máy — không bao giờ đưa lên kho
+/data/
+/data-cu-*/
+/data.dang-chep/
+/docker-compose.yml
+/.cap-nhat-tam/

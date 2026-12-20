@@ -1,0 +1,3 @@
+# Kho chứa bản mới nhất của gói. cap-nhat.bat / cap-nhat.sh tải từ đây.
+repo = https://github.com/TANHDZVCL/hop-thu-gop
+branch = main

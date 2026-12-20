@@ -1,0 +1,14 @@
+# Mỗi dòng một tài khoản Facebook, theo dạng:   số | tên hiển thị | proxy
+#
+# - "số" là mã cố định của tài khoản (1, 2, 3…). ĐỪNG đổi số của tài khoản đã đăng nhập.
+# - proxy để trống nếu không dùng. Các kiểu ghi được nhận:
+#       host:port
+#       host:port:user:pass
+#       user:pass@host:port
+#       socks5://user:pass@host:port
+# - Sửa file này xong thì chạy lại start.bat (Windows) hoặc ./start.sh (Linux/Mac).
+
+1 | FB 1 |
+2 | FB 2 |
+3 | FB 3 |
+4 | FB 4 |

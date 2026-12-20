@@ -1,0 +1,187 @@
+diff --git a/pkg/connector/backfill.go b/pkg/connector/backfill.go
+index 801244c..a60bd9e 100644
+--- a/pkg/connector/backfill.go
++++ b/pkg/connector/backfill.go
+@@ -29,6 +29,15 @@ var ErrorOnBackfillTimeout = true
+ var BackfillTimeout = 30 * time.Second
+ var BackfillForwardTimeout = 15 * time.Second
+ var BackfillBackgroundTimeout = 8 * time.Second
++var BackfillMaxTotalTime = 10 * time.Minute
++
++// Hop Thu Gop: settings for filling a chat that has no messages yet (the only time a standard Matrix
++// server can receive old messages). Chats take turns asking Facebook for history instead of all asking
++// at once right after login, and a chat waits for the answer instead of giving up after 5 seconds.
++var BackfillInitialTimeout = 20 * time.Second
++var BackfillInitialReRequests = 3
++var BackfillSlotWait = 3 * time.Minute
++var backfillSlots = make(chan struct{}, 4)
+ 
+ type BackfillCollector struct {
+ 	*table.UpsertMessages
+@@ -264,6 +273,25 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
+ 				},
+ 			}
+ 		}
++		initial := params.Forward && params.AnchorMessage == nil
++		if initial {
++			if upsert != nil && upsert.Range != nil && !upsert.Range.HasMoreBefore && len(upsert.Messages) > 0 {
++				zerolog.Ctx(ctx).Debug().Int("message_count", len(upsert.Messages)).Msg("Chat has no older messages than the ones that came with it")
++				return m.wrapBackfillEvents(ctx, params.Portal, upsert, params.AnchorMessage, params.Forward)
++			}
++			select {
++			case backfillSlots <- struct{}{}:
++				defer func() { <-backfillSlots }()
++			case <-time.After(BackfillSlotWait):
++				zerolog.Ctx(ctx).Warn().Msg("Too many chats are waiting for history, using only the messages that came with the chat")
++				if upsert != nil && len(upsert.Messages) > 0 {
++					return m.wrapBackfillEvents(ctx, params.Portal, upsert, params.AnchorMessage, params.Forward)
++				}
++				return nil, nil
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			}
++		}
+ 		doneCh := make(chan struct{})
+ 		collector := &BackfillCollector{
+ 			UpsertMessages: upsert,
+@@ -285,6 +313,8 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
+ 		}
+ 		if m.Main.Bridge.Background {
+ 			timeout = BackfillBackgroundTimeout
++		} else if initial {
++			timeout = BackfillInitialTimeout
+ 		}
+ 		ticker := time.NewTicker(5 * time.Second)
+ 		defer ticker.Stop()
+@@ -293,6 +323,30 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
+ 			return nil, fmt.Errorf("failed to request more history for thread %d", threadID)
+ 		}
+ 		timeouts := 0
++		// Hop Thu Gop: a large history request spans many pages. Keep waiting while pages keep arriving
++		// (up to BackfillMaxTotalTime), and when the wait does time out keep the pages collected so far.
++		collectedCount := func() int {
++			m.backfillLock.Lock()
++			defer m.backfillLock.Unlock()
++			if collector.UpsertMessages == nil {
++				return 0
++			}
++			return len(collector.UpsertMessages.Messages)
++		}
++		currentMin := func() (int64, string) {
++			m.backfillLock.Lock()
++			defer m.backfillLock.Unlock()
++			if rng := collector.UpsertMessages; rng != nil && rng.Range != nil && rng.Range.MinMessageId != "" {
++				return rng.Range.MinTimestampMs, rng.Range.MinMessageId
++			}
++			return oldestMessageTS, oldestMessageID
++		}
++		maxReRequests := MaxBackfillReRequests
++		if initial {
++			maxReRequests = BackfillInitialReRequests
++		}
++		lastCount := collectedCount()
++		lastProgress := start
+ 	Loop:
+ 		for {
+ 			select {
+@@ -300,23 +354,42 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
+ 				upsert = collector.UpsertMessages
+ 				break Loop
+ 			case <-ticker.C:
+-				if params.Forward && collector.UpsertMessages != nil && collector.UpsertMessages.Range.MinTimestampMs >= oldestMessageTS {
++				progressed := false
++				if count := collectedCount(); count > lastCount {
++					lastCount = count
++					lastProgress = time.Now()
++					progressed = true
++				}
++				if !initial && params.Forward && collector.UpsertMessages != nil && collector.UpsertMessages.Range.MinTimestampMs >= oldestMessageTS {
+ 					zerolog.Ctx(ctx).Warn().Msg("Backfill collector did not call done, but has all messages")
+ 					break Loop
+-				} else if time.Since(start) > timeout {
++				} else if time.Since(lastProgress) > timeout || time.Since(start) > BackfillMaxTotalTime {
+ 					zerolog.Ctx(ctx).Error().
+ 						Int64("thread_type", int64(params.Portal.Metadata.(*metaid.PortalMetadata).ThreadType)).
+ 						Int64("reference_timestamp_ms", oldestMessageTS).
+-						Int("re_requests", min(timeouts, MaxBackfillReRequests)).
++						Int("re_requests", min(timeouts, maxReRequests)).
+ 						Msg("Waiting for backfill collector timed out")
++					// Stop collecting before reading the result, so a late page can't modify it under us.
++					m.removeBackfillCollector(threadID, collector)
++					if partial := collector.UpsertMessages; partial != nil && len(partial.Messages) > 0 {
++						zerolog.Ctx(ctx).Warn().Int("message_count", len(partial.Messages)).Msg("Using the history collected before the timeout")
++						upsert = partial
++						break Loop
++					}
+ 					if ErrorOnBackfillTimeout {
+ 						return nil, fmt.Errorf("failed to backfill history")
+ 					}
+ 					break Loop
+ 				}
++				if progressed {
++					continue
++				}
+ 				// No response? Let's re-request that history again
+-				if timeouts < MaxBackfillReRequests && !m.requestMoreHistory(ctx, threadID, oldestMessageTS, oldestMessageID) {
+-					return nil, fmt.Errorf("failed to request more history for thread %d", threadID)
++				if timeouts < maxReRequests {
++					ts, id := currentMin()
++					if !m.requestMoreHistory(ctx, threadID, ts, id) {
++						return nil, fmt.Errorf("failed to request more history for thread %d", threadID)
++					}
+ 				}
+ 				timeouts++
+ 			case <-ctx.Done():
+diff --git a/pkg/connector/history.go b/pkg/connector/history.go
+index d7ea469..7127751 100644
+--- a/pkg/connector/history.go
++++ b/pkg/connector/history.go
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"slices"
+ 	"strconv"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/rs/zerolog"
+@@ -62,6 +63,27 @@ func (m *MetaClient) encryptedHistoryState() string {
+ 	return encryptedHistoryAvailable
+ }
+ 
++// HistoryDecisionWait is how long newly created encrypted chats wait for the user to restore (or skip)
++// encrypted history. The window starts when the first chat waits and is shared by the whole login.
++var HistoryDecisionWait = 5 * time.Minute
++var historyDecisionDeadlines sync.Map
++
++func (m *MetaClient) waitForHistoryDecision(ctx context.Context) bool {
++	if m.encryptedHistoryState() != encryptedHistoryAvailable {
++		return m.canBackfillEncrypted()
++	}
++	value, _ := historyDecisionDeadlines.LoadOrStore(m.UserLogin.ID, time.Now().Add(HistoryDecisionWait))
++	deadline := value.(time.Time)
++	for m.encryptedHistoryState() == encryptedHistoryAvailable && time.Now().Before(deadline) {
++		select {
++		case <-ctx.Done():
++			return false
++		case <-time.After(2 * time.Second):
++		}
++	}
++	return m.canBackfillEncrypted()
++}
++
+ func (m *MetaClient) sendEncryptedHistoryState() {
+ 	if state := m.UserLogin.BridgeState.GetPrevUnsent(); state.StateEvent == status.StateConnected {
+ 		m.sendBridgeState(state)
+@@ -128,6 +150,12 @@ func (m *MetaClient) fetchMixedHistory(ctx context.Context, params bridgev2.Fetc
+ 		return nil, nil
+ 	} else if !m.canBackfillEncrypted() {
+ 		if params.Forward {
++			// Hop Thu Gop: chats are created right after login, while the user may still be entering the
++			// secure storage PIN. A standard Matrix server can only receive old messages when a chat is
++			// first filled, so give the user a moment to decide before filling an empty chat.
++			if params.AnchorMessage == nil && m.waitForHistoryDecision(ctx) {
++				return m.fetchEncryptedCatchup(ctx, params)
++			}
+ 			return nil, nil
+ 		} else if params.Task != nil && params.Task.FromQueue {
+ 			return &bridgev2.FetchMessagesResponse{Pending: true}, nil
